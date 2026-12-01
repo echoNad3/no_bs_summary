@@ -27,6 +27,17 @@ let serviceWorkerVersion = 1;
 let holdSummary = false;
 let releaseHeldSummary;
 let summaryRequests = 0;
+let reconnectJobId;
+let reconnectMode = false;
+let reopenedForReconnect = false;
+let canFinishReconnectJob = false;
+let reconnectSubmissions = 0;
+let reconnectPolls = 0;
+const reconnectJobIds = new Set();
+let releaseReconnectResponses;
+const lostAcknowledgment = new Promise((resolve) => {
+  releaseReconnectResponses = resolve;
+});
 const server = createStaticServer();
 let browser;
 let context;
@@ -104,10 +115,48 @@ try {
   assert.equal(await page.locator('#result').isHidden(), true);
   assert.equal(summaryRequests, 1);
   report.checks.idleUpdatePreservesDraftWithoutRegeneration = true;
+
+  await context.close();
+  context = await browser.newContext({ viewport: { width: 360, height: 800 } });
+  const interrupted = await context.newPage();
+  await interrupted.goto(baseUrl);
+  await interrupted.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+  await interrupted.waitForFunction(() => navigator.serviceWorker.controller !== null);
+
+  reconnectMode = true;
+  await interrupted.locator('#url').fill(firstUrl);
+  await interrupted.locator('#submit').click();
+  await interrupted.waitForFunction(() => localStorage.getItem('nbs-pending-summary-job') !== null);
+  await waitFor(() => reconnectSubmissions >= 1);
+  await context.setOffline(true);
+  await interrupted.waitForFunction(() =>
+    document.querySelector('#status')?.textContent?.includes('Offline.'),
+  );
+  await interrupted.close();
+  const submissionsBeforeReopen = reconnectSubmissions;
+  reopenedForReconnect = true;
+  releaseReconnectResponses();
+  await context.setOffline(false);
+  const reopened = await context.newPage();
+  await reopened.goto(baseUrl);
+  await waitFor(() => reconnectPolls >= 1);
+  assert.equal(await reopened.locator('#url').inputValue(), firstUrl);
+  assert.ok(reconnectSubmissions > submissionsBeforeReopen);
+  canFinishReconnectJob = true;
+  await reopened.locator('#result').waitFor({ state: 'visible' });
+  assert.equal(await reopened.locator('#verdict').innerText(), 'SKIM');
+  assert.ok(reconnectPolls >= 2);
+  assert.deepEqual([...reconnectJobIds], [reconnectJobId]);
+  assert.equal(
+    await reopened.evaluate(() => localStorage.getItem('nbs-pending-summary-job')),
+    null,
+  );
+  report.checks.resumedSameJobAfterLostAcknowledgmentOfflineAndReopen = true;
 } catch (error) {
   failure = error;
   report.failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
 } finally {
+  releaseReconnectResponses();
   await context?.close();
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));
@@ -133,6 +182,14 @@ async function installUpdateRecorder(page, marker) {
   }, marker);
 }
 
+async function waitFor(condition) {
+  for (let step = 0; step < 100; step += 1) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('Timed out waiting for the summary job request.');
+}
+
 function createStaticServer() {
   return createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', 'http://localhost');
@@ -148,7 +205,35 @@ function createStaticServer() {
       response.end(JSON.stringify({ title: 'Update smoke video' }));
       return;
     }
-    if (url.pathname === '/api/summarize') {
+    if (url.pathname === '/api/summary-job') {
+      if (reconnectMode) {
+        const id = request.headers['x-summary-job'];
+        reconnectJobIds.add(id);
+        if (request.method === 'POST') {
+          reconnectSubmissions += 1;
+          reconnectJobId ??= id;
+          if (!reopenedForReconnect) {
+            await lostAcknowledgment;
+            response.destroy();
+            return;
+          }
+        } else {
+          reconnectPolls += 1;
+        }
+        if (!id || id !== reconnectJobId) {
+          response.writeHead(409).end();
+          return;
+        }
+        if (request.method === 'GET' && reconnectPolls === 1) {
+          response.writeHead(502, { 'Content-Type': 'text/html' }).end('<h1>Bad gateway</h1>');
+          return;
+        }
+        response.setHeader('Content-Type', 'application/json');
+        if (canFinishReconnectJob)
+          response.end(JSON.stringify({ status: 'done', result: fixture }));
+        else response.writeHead(202).end(JSON.stringify({ status: 'running' }));
+        return;
+      }
       summaryRequests += 1;
       if (holdSummary) {
         await new Promise((resolve) => {
@@ -158,7 +243,7 @@ function createStaticServer() {
         });
       }
       response.setHeader('Content-Type', 'application/json');
-      response.end(JSON.stringify(fixture));
+      response.end(JSON.stringify({ status: 'done', result: fixture }));
       return;
     }
 

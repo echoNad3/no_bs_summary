@@ -17,7 +17,7 @@ const productionStatusUrl = 'https://no-bs-summary.echonad3.workers.dev/api/stat
 const productionMetadataUrl = 'https://no-bs-summary.echonad3.workers.dev/api/video-metadata';
 const rawCaptionText = '  Original  captions \n[Music]\n[Music]\nLast line. ';
 let baseUrl = '';
-let localApiUrl = '';
+let localJobUrl = '';
 let localStatusUrl = '';
 let extensionRegenerationCalls = 0;
 const summaryFixture = {
@@ -70,7 +70,7 @@ try {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Static test server did not start.');
   baseUrl = `http://127.0.0.1:${address.port}`;
-  localApiUrl = `${baseUrl}/api/summarize`;
+  localJobUrl = `${baseUrl}/api/summary-job`;
   localStatusUrl = `${baseUrl}/api/status`;
 
   context = await chromium.launchPersistentContext(userDataDir, {
@@ -144,13 +144,15 @@ try {
     },
   );
 
-  await context.route(localApiUrl, async (route) => {
+  await context.route(localJobUrl, async (route) => {
     const input = route.request().postDataJSON();
     if (input?.regenerate === true) await new Promise((resolve) => setTimeout(resolve, 150));
     await route.fulfill({
       status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(input?.regenerate === true ? regeneratedFixture : summaryFixture),
+      json: {
+        status: 'done',
+        result: input?.regenerate === true ? regeneratedFixture : summaryFixture,
+      },
     });
   });
   await context.route(localStatusUrl, async (route) => {
@@ -236,7 +238,7 @@ try {
   await installLoadingRecorder(pwaPage);
   const pwaResponsePromise = waitForSummaryResponse(pwaPage);
   await pwaPage.locator('#submit').click();
-  const pwaPayload = await (await pwaResponsePromise).json();
+  const { result: pwaPayload } = await (await pwaResponsePromise).json();
   await pwaPage.locator('#result').waitFor({ state: 'visible', timeout: 20_000 });
   await assertLoadingRecorded(pwaPage);
   assert.equal(await pwaSettings.isHidden(), true);
@@ -266,23 +268,22 @@ try {
   const heldRequest = new Promise((resolve) => {
     releaseHeldRequest = resolve;
   });
-  await cancelPage.route(localApiUrl, async (route) => {
+  await cancelPage.route(localJobUrl, async (route) => {
     await heldRequest;
     try {
       await route.fulfill({
         status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(pwaPayload),
+        json: { status: 'done', result: pwaPayload },
       });
     } catch {
-      // The request is expected to be aborted by the Cancel button.
+      // The request is expected to be aborted by the Stop waiting button.
     }
   });
   await cancelPage.locator('#url').fill(youtubeUrl);
   await cancelPage.locator('#submit').click();
   await cancelPage.locator('#cancel-request').waitFor({ state: 'visible' });
   await cancelPage.locator('#cancel-request').click();
-  await waitForText(cancelPage.locator('#status'), 'Cancelled.');
+  await waitForText(cancelPage.locator('#status'), 'Tap Cut the BS to resume.');
   assert.equal(await cancelPage.locator('#submit').isEnabled(), true);
   assert.equal(await cancelPage.locator('#cancel-request').isHidden(), true);
   releaseHeldRequest();
@@ -626,7 +627,7 @@ try {
   const unexpectedRequestFailures = requestFailures.filter(
     ({ url, errorText }) =>
       !url.startsWith('http://local.adguard.org/') &&
-      !(url.endsWith('/api/summarize') && errorText === 'net::ERR_ABORTED'),
+      !((url === localJobUrl || url === productionApiUrl) && errorText === 'net::ERR_ABORTED'),
   );
   assert.deepEqual(unexpectedRequestFailures, []);
 
@@ -766,7 +767,7 @@ async function assertRawTranscriptCopy(page) {
   await waitForText(page.locator('#transcript-status'), 'Copy the selected transcript.');
 }
 
-async function waitForSummaryResponse(page, apiUrl = localApiUrl) {
+async function waitForSummaryResponse(page, apiUrl = localJobUrl) {
   return page.waitForResponse(
     (response) => response.url() === apiUrl && response.status() === 200,
     { timeout: 20_000 },

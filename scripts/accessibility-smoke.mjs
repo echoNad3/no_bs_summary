@@ -199,9 +199,9 @@ async function assertSummaryResult(page, label) {
 function createStaticServer(root, fixture) {
   return createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', 'http://localhost');
-    if (url.pathname === '/api/summarize') {
+    if (url.pathname === '/api/summary-job') {
       response.setHeader('Content-Type', 'application/json');
-      response.end(JSON.stringify(fixture));
+      response.end(JSON.stringify({ status: 'done', result: fixture }));
       return;
     }
     if (url.pathname === '/api/video-metadata') {

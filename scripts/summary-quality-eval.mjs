@@ -93,9 +93,12 @@ if (existsSync('.env')) process.loadEnvFile('.env');
 if (!process.env.GEMINI_API_KEY)
   throw new Error('GEMINI_API_KEY is required for this optional diagnostic.');
 const model = option('--model', 'gemini-3.1-flash-lite');
+const baselineModel = option('--baseline-model', model);
+const candidateModel = option('--candidate-model', model);
 const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const identity = {
   model,
+  ...(baselineModel !== model || candidateModel !== model ? { baselineModel, candidateModel } : {}),
   baseline: baseline.GEMINI_PROMPT_VERSION,
   candidate: candidate.GEMINI_PROMPT_VERSION,
   thinking: thinking ?? 'provider-default',
@@ -122,10 +125,11 @@ for (const source of sources) {
       if (report.runs.some((run) => run.key === key)) continue;
       if (report.runs.length >= 20) throw new Error('Diagnostic request budget exhausted.');
       const module = version === 'baseline' ? baseline : candidate;
+      const runModel = version === 'baseline' ? baselineModel : candidateModel;
       const attempts = [];
       const provider = new module.GeminiSummaryProvider(
         process.env.GEMINI_API_KEY,
-        model,
+        runModel,
         async (params, options) => {
           if (thinking)
             params = {
@@ -162,6 +166,7 @@ for (const source of sources) {
         name: source.name,
         round,
         version,
+        model: runModel,
         prompt: module.GEMINI_PROMPT_VERSION,
         sourceHash: source.sourceHash,
       };
@@ -222,3 +227,4 @@ for (const source of sources) {
   }
   if (process.exitCode) break;
 }
+if (report.runs.some((run) => run.status === 'failed')) process.exitCode ||= 1;

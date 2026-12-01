@@ -4,7 +4,6 @@ import {
   ApiClientError,
   CURRENT_SUMMARY_OUTPUT_VERSION,
   checkBackend,
-  summarizeVideo,
 } from '../../shared/api-client.js';
 import type { StoredSummaryResult, SummarizeInput } from '../../shared/api-client.js';
 import {
@@ -24,6 +23,14 @@ import { AppUpdater, type AppUpdateState } from './app-updater.js';
 import { fetchLatestApk, readCachedLatestApk, type LatestApk } from './apk-version.js';
 import { hideLaunchScreen } from './launch-screen.js';
 import { readSharedValues } from './share.js';
+import {
+  canResumeSummaryJob,
+  forgetSummaryJob,
+  loadSummaryJob,
+  startSummaryJob,
+  waitForSummaryJob,
+  type PendingSummaryJob,
+} from './summary-job.js';
 import './styles.css';
 
 const PASSWORD_STORAGE_KEY = 'nbs-app-password';
@@ -82,6 +89,7 @@ const appUpdateProgressFill = requiredElement<HTMLElement>('app-update-progress-
 const appUpdateProgressValue = requiredElement<HTMLElement>('app-update-progress-value');
 
 let activeRequest: AbortController | undefined;
+let pendingSummaryJob: PendingSummaryJob | undefined;
 let summaryWaitHint: ReturnType<typeof setTimeout> | undefined;
 let activeRequestKind: 'generate' | 'regenerate' | undefined;
 let renderedSummary: RenderedSummary | undefined;
@@ -117,6 +125,18 @@ if (shared.wasShared && window.location.search) {
 }
 if (!shared.wasShared) restoreLastSummary();
 restoreReloadDraft();
+const savedJob = loadSummaryJob();
+if (
+  savedJob &&
+  (!shared.wasShared || videoIdFrom(shared.url ?? '') === videoIdFrom(savedJob.input.url))
+) {
+  urlInput.value = shared.url || savedJob.input.url;
+  titleInput.value = (shared.wasShared && titleInput.value) || savedJob.input.title || '';
+  pendingSummaryJob = {
+    ...savedJob,
+    input: { ...savedJob.input, url: urlInput.value, title: titleInput.value || undefined },
+  };
+}
 if (titleInput.value.trim()) titleVideoId = videoIdFrom(urlInput.value);
 updateVideoPreview();
 updateAndroidUpdateUi();
@@ -147,7 +167,10 @@ togglePasswordButton.addEventListener('click', togglePasswordVisibility);
 cancelButton.addEventListener('click', cancelFromButton);
 regenerateButton.addEventListener('click', () => void submitSummary(true));
 bindCopyTranscript('', urlInput, passwordInput);
-retryButton.addEventListener('click', () => void submitSummary(lastAttemptWasRegeneration));
+retryButton.addEventListener('click', () => {
+  if (pendingSummaryJob) void runPendingSummary(pendingSummaryJob);
+  else void submitSummary(lastAttemptWasRegeneration);
+});
 diagnosticsButton.addEventListener('click', () => void copyDiagnostics());
 testConnectionButton.addEventListener('click', () => void testConnection());
 appUpdateAction.addEventListener('click', () => void handleAppUpdateAction());
@@ -170,7 +193,10 @@ videoThumbnail.addEventListener('error', () => {
   videoPreview.hidden = true;
 });
 
-window.addEventListener('online', updateConnectivity);
+window.addEventListener('online', () => {
+  updateConnectivity();
+  if (pendingSummaryJob) void runPendingSummary(pendingSummaryJob);
+});
 window.addEventListener('offline', updateConnectivity);
 window.addEventListener('focus', () => {
   if (settingsDialog.open) void refreshAndroidUpdateInfo();
@@ -181,6 +207,7 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 updateConnectivity();
+if (pendingSummaryJob) void runPendingSummary(pendingSummaryJob);
 
 async function submitSummary(regenerate = false): Promise<void> {
   if (activeRequest || (!regenerate && !form.reportValidity())) return;
@@ -196,7 +223,23 @@ async function submitSummary(regenerate = false): Promise<void> {
     title: previous?.title ?? (titleInput.value.trim() || undefined),
     language: 'en',
   };
-  const expectedVideoId = previous?.response.videoId ?? videoIdFrom(input.url);
+  const existing = pendingSummaryJob;
+  const job =
+    existing &&
+    existing.regenerate === regenerate &&
+    videoIdFrom(existing.input.url) === videoIdFrom(input.url)
+      ? existing
+      : startSummaryJob(input, regenerate);
+  await runPendingSummary(job);
+}
+
+async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
+  if (activeRequest || !navigator.onLine) return;
+  const { input, regenerate } = job;
+  pendingSummaryJob = job;
+  if (regenerate && videoIdFrom(renderedSummary?.url ?? '') !== videoIdFrom(input.url))
+    clearResult();
+  const expectedVideoId = videoIdFrom(input.url);
   const password = passwordInput.value.trim();
   const controller = new AbortController();
   activeRequest = controller;
@@ -209,16 +252,12 @@ async function submitSummary(regenerate = false): Promise<void> {
   setBusy(true, regenerate);
   setStatus(regenerate ? 'Regenerating…' : 'Working…');
   summaryWaitHint = setTimeout(() => {
-    if (activeRequest === controller) setStatus('Still waiting for the summary service…');
+    if (activeRequest === controller) setStatus('Still working. You can come back for the result.');
   }, 15_000);
   savePassword(password);
 
   try {
-    const response = await summarizeVideo('', input, {
-      password,
-      signal: controller.signal,
-      regenerate,
-    });
+    const response = await waitForSummaryJob(job, password, controller.signal);
     if (activeRequest !== controller) return;
     if (expectedVideoId && response.videoId !== expectedVideoId) {
       throw new ApiClientError('The returned summary was for a different video. Try again.');
@@ -227,11 +266,13 @@ async function submitSummary(regenerate = false): Promise<void> {
     const resolvedTitle = videoIdFrom(input.url) === response.videoId ? input.title?.trim() : '';
     renderResult(response, { ...input, title: resolvedTitle || input.title });
     saveLastSummary(renderedSummary);
+    clearPendingSummary();
     setStatus(regenerate ? 'Fresh summary ready.' : 'Summary ready.', 'success');
     void refreshBackendStatus();
   } catch (error) {
     if (activeRequest !== controller) return;
     if (error instanceof ApiClientError && error.code === 'REQUEST_CANCELLED') return;
+    if (!canResumeSummaryJob(error)) clearPendingSummary();
     lastFailure = error instanceof Error ? error : new Error('Unknown client error');
     setStatus(
       error instanceof ApiClientError ? error.message : 'Something went wrong. Try again.',
@@ -261,7 +302,13 @@ function handleSummaryInputChanged(): void {
   if (status.dataset.code !== 'offline') setStatus('');
 }
 
-function cancelActiveRequest(): void {
+function clearPendingSummary(): void {
+  if (pendingSummaryJob) forgetSummaryJob(pendingSummaryJob.id);
+  pendingSummaryJob = undefined;
+}
+
+function cancelActiveRequest(keepJob = false): void {
+  if (!keepJob) clearPendingSummary();
   if (!activeRequest) return;
   clearSummaryWaitHint();
   activeRequest.abort();
@@ -280,8 +327,8 @@ function clearSummaryWaitHint(): void {
 function cancelFromButton(): void {
   if (!activeRequest) return;
   const wasRegenerating = activeRequestKind === 'regenerate';
-  cancelActiveRequest();
-  setStatus(wasRegenerating ? 'Regeneration cancelled. Previous summary kept.' : 'Cancelled.');
+  cancelActiveRequest(true);
+  setStatus(wasRegenerating ? 'Tap Regenerate to resume.' : 'Tap Cut the BS to resume.');
 }
 
 function loadSavedPassword(): string {
@@ -686,8 +733,14 @@ function updateConnectivity(): void {
   submitButton.disabled = Boolean(activeRequest) || !online;
   regenerateButton.disabled = Boolean(activeRequest) || !online;
   if (!online) {
-    cancelActiveRequest();
-    setStatus('Offline. Summaries need a connection.', 'error', 'offline');
+    cancelActiveRequest(true);
+    setStatus(
+      pendingSummaryJob
+        ? 'Offline. Your summary will resume when you reconnect.'
+        : 'Offline. Summaries need a connection.',
+      'error',
+      'offline',
+    );
   } else if (status.dataset.code === 'offline') {
     setStatus('Back online.');
   }
@@ -780,7 +833,7 @@ function restoreReloadDraft(): void {
   try {
     const raw = sessionStorage.getItem(RELOAD_DRAFT_STORAGE_KEY);
     sessionStorage.removeItem(RELOAD_DRAFT_STORAGE_KEY);
-    if (!raw) return;
+    if (!raw || shared.wasShared) return;
     const draft = JSON.parse(raw) as { url?: unknown; title?: unknown };
     if (typeof draft.url !== 'string' || typeof draft.title !== 'string') return;
     urlInput.value = draft.url;

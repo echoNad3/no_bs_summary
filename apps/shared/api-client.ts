@@ -178,6 +178,34 @@ export async function summarizeVideo(
   return payload;
 }
 
+export async function requestSummaryJob(
+  id: string,
+  input: SummarizeInput | undefined,
+  options: SummarizeOptions,
+): Promise<SummaryResult | undefined> {
+  const payload = asObject(
+    await requestVideoResult(
+      '',
+      '/api/summary-job',
+      {
+        method: input ? 'POST' : 'GET',
+        headers: { 'content-type': 'application/json', 'x-summary-job': id },
+        body:
+          input &&
+          JSON.stringify({
+            url: input.url,
+            language: input.language,
+            regenerate: options.regenerate ?? false,
+          }),
+      },
+      options,
+    ),
+  );
+  if (payload?.status === 'queued' || payload?.status === 'running') return undefined;
+  if (payload?.status === 'done' && isSummaryResult(payload.result)) return payload.result;
+  throw new ApiClientError('The summary job returned an invalid response.', 'INVALID_RESPONSE');
+}
+
 export async function fetchRawTranscript(
   apiBase: string,
   videoId: string,
@@ -354,7 +382,13 @@ async function readJson(response: Response): Promise<unknown> {
   try {
     return (await response.json()) as unknown;
   } catch {
-    throw new ApiClientError('The backend returned invalid JSON.', 'INVALID_RESPONSE');
+    throw new ApiClientError(
+      'The backend returned invalid JSON.',
+      'INVALID_RESPONSE',
+      response.status,
+      retryAfterSeconds(response),
+      response.headers.get('x-request-id') ?? undefined,
+    );
   }
 }
 

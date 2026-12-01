@@ -1,5 +1,7 @@
-import { ProductError, SummaryService } from './product/service.js';
+import { DurableObject } from 'cloudflare:workers';
+import { parseSummaryRequest, ProductError, SummaryService } from './product/service.js';
 import type { SummaryRequestOptions } from './product/service.js';
+import type { SummarizeRequest, SummarizeResponse } from './product/schema.js';
 import { KvSummaryCache } from './product/kv-summary-cache.js';
 import type { KvNamespaceLike } from './product/kv-summary-cache.js';
 import {
@@ -44,6 +46,7 @@ export interface WorkerEnv {
   ASSETS: AssetsFetcherLike;
   SUMMARIES: KvNamespaceLike;
   GENERATION_QUOTA?: GenerationQuotaNamespaceLike;
+  SUMMARY_JOBS?: GenerationQuotaNamespaceLike;
   GEMINI_API_KEY?: string;
   TRANSCRIPTAPI_API_KEY?: string;
   APP_PASSWORD?: string;
@@ -223,6 +226,10 @@ async function routeRequest(
     return summarize(request, env, deps, now, corsHeaders);
   }
 
+  if (url.pathname === '/api/summary-job' && ['GET', 'POST'].includes(request.method)) {
+    return summaryJob(request, env, deps, now, corsHeaders);
+  }
+
   if (url.pathname.startsWith('/api/')) {
     return json(
       404,
@@ -281,7 +288,11 @@ async function rawTranscript(
       : 'free';
     try {
       await withinDeadline(
-        consumeGenerationQuota(request, env, deps, now(), access),
+        (async () => {
+          const requestTime = now();
+          const quota = await generationQuotaRequestFor(request, env, requestTime);
+          await consumeGenerationQuota(quota, env, deps, requestTime, access);
+        })(),
         context,
         5_000,
       );
@@ -383,31 +394,40 @@ async function summarize(
     env.APP_PASSWORD,
   );
 
-  const client = request.headers.get('cf-connecting-ip') ?? 'unknown';
-  const rateLimiter = deps.rateLimiter ?? defaultRateLimiter;
-  const requestTime = now();
-  if (!rateLimiter.allow(client, requestTime)) {
-    const retryAfterSeconds = rateLimiter.retryAfterSeconds(client, requestTime);
-    return json(
-      429,
-      {
-        error: {
-          code: 'RATE_LIMITED',
-          message: `Too many requests. Try again in ${retryAfterSeconds} seconds.`,
-        },
-      },
-      { ...corsHeaders, 'Retry-After': String(retryAfterSeconds) },
-    );
-  }
-
+  enforceSummaryRateLimit(request, deps, now());
   const input = await readJsonBody(request);
-  const service = deps.service ?? getService(env);
   const access: QuotaAccess = ownerAccess ? 'owner' : 'free';
+  const result = await runSummary(input, env, deps, async () => {
+    const requestTime = now();
+    const quota = await generationQuotaRequestFor(request, env, requestTime);
+    await consumeGenerationQuota(quota, env, deps, requestTime, access);
+  });
+  return json(200, result, corsHeaders);
+}
+
+function enforceSummaryRateLimit(request: Request, deps: WorkerDeps, now: number): void {
+  const client = request.headers.get('cf-connecting-ip') ?? 'unknown';
+  const limiter = deps.rateLimiter ?? defaultRateLimiter;
+  if (limiter.allow(client, now)) return;
+  const retry = limiter.retryAfterSeconds(client, now);
+  throw new ProductError(
+    429,
+    'RATE_LIMITED',
+    `Too many requests. Try again in ${retry} seconds.`,
+    retry,
+  );
+}
+
+async function runSummary(
+  input: unknown,
+  env: WorkerEnv,
+  deps: WorkerDeps,
+  beforeGenerate: () => Promise<void>,
+): Promise<SummarizeResponse & { delivery?: { summaryCacheHit: boolean; requestMs: number } }> {
+  const service = deps.service ?? getService(env);
   const requestOptions: SummaryRequestOptions = {
     waitUntil: deps.waitUntil,
-    beforeGenerate: async () => {
-      await consumeGenerationQuota(request, env, deps, now(), access);
-    },
+    beforeGenerate,
     onDiagnostic: (details) => {
       diagnostic = details;
     },
@@ -429,13 +449,195 @@ async function summarize(
       }),
     );
   }
-  return json(
-    200,
-    diagnostic
-      ? { ...result, delivery: { summaryCacheHit: diagnostic.summaryCacheHit, requestMs } }
-      : result,
-    corsHeaders,
+  return diagnostic
+    ? { ...result, delivery: { summaryCacheHit: diagnostic.summaryCacheHit, requestMs } }
+    : result;
+}
+
+interface SummaryJobStart {
+  input: SummarizeRequest;
+  userKey: string;
+  access: QuotaAccess;
+  requestId: string;
+}
+
+type SummaryJobState = { requestId: string; expiresAt: number } & (
+  | { status: 'queued'; start: SummaryJobStart }
+  | { status: 'running'; startedAt: number }
+  | { status: 'done'; result: Awaited<ReturnType<typeof runSummary>> }
+  | {
+      status: 'failed';
+      error: { code: string; message: string };
+      httpStatus: number;
+      retryAfter?: number;
+    }
+);
+
+const JOB_RECORD = 'job';
+const JOB_RETENTION_MS = 24 * 60 * 60 * 1000;
+const JOB_WATCHDOG_MS = 120_000;
+
+async function summaryJob(
+  request: Request,
+  env: WorkerEnv,
+  deps: WorkerDeps,
+  now: () => number,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const id = request.headers.get('x-summary-job') ?? '';
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(id)) {
+    throw new ProductError(400, 'INVALID_JOB', 'Invalid summary job ID.');
+  }
+  if (!env.SUMMARY_JOBS) {
+    throw new ProductError(503, 'JOBS_UNAVAILABLE', 'Summary jobs are temporarily unavailable.');
+  }
+  let body: string | undefined;
+  if (request.method === 'POST') {
+    enforceSummaryRateLimit(request, deps, now());
+    const { input } = parseSummaryRequest(await readJsonBody(request));
+    const [{ userKey }, owner] = await Promise.all([
+      generationQuotaRequestFor(request, env, now()),
+      passwordMatches(request.headers.get('x-app-password'), env.APP_PASSWORD),
+    ]);
+    body = JSON.stringify({
+      input,
+      userKey,
+      access: owner ? 'owner' : 'free',
+      requestId: deps.requestId,
+    });
+  }
+  // The random job ID is a capability. It stays out of URLs and server logs.
+  const response = await env.SUMMARY_JOBS.getByName(id).fetch(
+    new Request('https://summary-job.internal', { method: request.method, body }),
   );
+  const result = new Response(response.body, response);
+  for (const [header, value] of Object.entries(corsHeaders)) result.headers.set(header, value);
+  return result;
+}
+
+export class SummaryJob extends DurableObject<RuntimeEnv> {
+  override async fetch(request: Request): Promise<Response> {
+    const storage = this.ctx.storage;
+    let state: SummaryJobState | undefined;
+    if (request.method === 'POST') {
+      const start = await request.json<SummaryJobStart>();
+      state = await storage.transaction(async (transaction) => {
+        const existing = await transaction.get<SummaryJobState>(JOB_RECORD);
+        if (existing) return existing;
+        const created: SummaryJobState = {
+          status: 'queued',
+          start,
+          requestId: start.requestId,
+          expiresAt: Date.now() + JOB_RETENTION_MS,
+        };
+        await transaction.put(JOB_RECORD, created);
+        await transaction.setAlarm(Date.now());
+        return created;
+      });
+    } else {
+      state = await storage.get<SummaryJobState>(JOB_RECORD);
+    }
+    if (!state || state.expiresAt <= Date.now()) {
+      return json(404, {
+        error: {
+          code: 'JOB_NOT_FOUND',
+          message: 'This summary job expired or could not be found.',
+        },
+      });
+    }
+    const headers: Record<string, string> = { 'X-Request-Id': state.requestId };
+    if (state.status === 'failed') {
+      if (state.retryAfter) headers['Retry-After'] = String(state.retryAfter);
+      return json(state.httpStatus, { status: state.status, error: state.error }, headers);
+    }
+    if (state.status === 'done')
+      return json(200, { status: state.status, result: state.result }, headers);
+    return json(202, { status: state.status }, headers);
+  }
+
+  override async alarm(): Promise<void> {
+    const storage = this.ctx.storage;
+    const state = await storage.get<SummaryJobState>(JOB_RECORD);
+    if (!state) return;
+    const now = Date.now();
+    if (state.expiresAt <= now) {
+      await storage.delete(JOB_RECORD);
+      return;
+    }
+    if (state.status === 'done' || state.status === 'failed') {
+      await storage.setAlarm(state.expiresAt);
+      return;
+    }
+    const base = { requestId: state.requestId, expiresAt: state.expiresAt };
+    if (state.status === 'running') {
+      const watchdogAt = state.startedAt + JOB_WATCHDOG_MS;
+      if (watchdogAt > now) {
+        await storage.setAlarm(watchdogAt);
+        return;
+      }
+      await this.finish({
+        ...base,
+        status: 'failed',
+        httpStatus: 504,
+        error: {
+          code: 'JOB_INTERRUPTED',
+          message: 'Summary processing was interrupted. Try again.',
+        },
+      });
+      return;
+    }
+    const { start } = state;
+    // Persist the claim before I/O. A replayed alarm must not consume quota or fetch captions again.
+    await storage.transaction(async (transaction) => {
+      await transaction.put(JOB_RECORD, {
+        ...base,
+        status: 'running',
+        startedAt: now,
+      } satisfies SummaryJobState);
+      await transaction.setAlarm(now + JOB_WATCHDOG_MS);
+    });
+    const deps: WorkerDeps = {
+      requestId: state.requestId,
+      waitUntil: (operation) => this.ctx.waitUntil(operation),
+    };
+    let terminal: SummaryJobState;
+    try {
+      const result = await runSummary(start.input, this.env, deps, async () => {
+        const current = Date.now();
+        const quota = quotaForUser(this.env, current, start.userKey);
+        await consumeGenerationQuota(quota, this.env, deps, current, start.access);
+      });
+      terminal = { ...base, status: 'done', result };
+    } catch (error) {
+      const failure =
+        error instanceof ProductError
+          ? error
+          : new ProductError(500, 'INTERNAL_ERROR', 'Unexpected server error.');
+      console.error(
+        JSON.stringify({
+          event: 'summary_job_failed',
+          requestId: base.requestId,
+          code: failure.code,
+          ...failure.diagnostics,
+        }),
+      );
+      terminal = {
+        ...base,
+        status: 'failed',
+        httpStatus: failure.statusCode,
+        retryAfter: failure.retryAfterSeconds,
+        error: { code: failure.code, message: failure.message },
+      };
+    }
+    await this.finish(terminal);
+  }
+
+  private async finish(state: SummaryJobState): Promise<void> {
+    await this.ctx.storage.transaction(async (transaction) => {
+      await transaction.put(JOB_RECORD, state);
+      await transaction.setAlarm(state.expiresAt);
+    });
+  }
 }
 
 async function readGenerationQuotaStatus(
@@ -457,13 +659,12 @@ async function readGenerationQuotaStatus(
 }
 
 async function consumeGenerationQuota(
-  request: Request,
+  input: GenerationQuotaRequest,
   env: WorkerEnv,
   deps: WorkerDeps,
   now: number,
   access: QuotaAccess,
 ): Promise<void> {
-  const input = await generationQuotaRequestFor(request, env, now);
   let decision;
   try {
     decision = await generationQuotaClient(env, deps).consume(input, access);
@@ -517,6 +718,10 @@ async function generationQuotaRequestFor(
     );
   }
   const userKey = await freeQuotaUserKey(request.headers.get('cf-connecting-ip'), password);
+  return quotaForUser(env, now, userKey);
+}
+
+function quotaForUser(env: WorkerEnv, now: number, userKey: string): GenerationQuotaRequest {
   return generationQuotaRequest(
     now,
     userKey,
@@ -554,7 +759,7 @@ function corsHeadersFor(request: Request, url: URL): Record<string, string> | un
   return {
     'Access-Control-Allow-Origin': origin,
     Vary: 'Origin',
-    'Access-Control-Allow-Headers': 'Content-Type, X-App-Password',
+    'Access-Control-Allow-Headers': 'Content-Type, X-App-Password, X-Summary-Job',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Expose-Headers': 'X-Request-Id, Retry-After',
   };

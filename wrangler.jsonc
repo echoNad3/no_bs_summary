@@ -21,9 +21,13 @@
   ],
   "exports": {
     "GenerationQuota": { "type": "durable-object", "storage": "sqlite" },
+    "SummaryJob": { "type": "durable-object", "storage": "sqlite" },
   },
   "durable_objects": {
-    "bindings": [{ "name": "GENERATION_QUOTA", "class_name": "GenerationQuota" }],
+    "bindings": [
+      { "name": "GENERATION_QUOTA", "class_name": "GenerationQuota" },
+      { "name": "SUMMARY_JOBS", "class_name": "SummaryJob" },
+    ],
   },
   "secrets": {
     "required": ["APP_PASSWORD", "GEMINI_API_KEY", "TRANSCRIPTAPI_API_KEY"],

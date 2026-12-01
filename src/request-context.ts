@@ -5,6 +5,7 @@ export interface RequestContext {
   stageStartedAt?: number;
   transcriptMs?: number;
   modelAttempts: number;
+  attemptedModel?: string;
   transcriptRetries: number;
   summaryRetries: number;
   retryReason?: 'transport' | 'repair';

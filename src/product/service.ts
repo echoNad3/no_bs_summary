@@ -44,6 +44,7 @@ export interface SummaryRequestOptions {
     retries?: SummarizeResponse['retries'];
     retryReason?: RequestContext['retryReason'];
     modelAttempts?: number;
+    attemptedModel?: string;
     providerStatus?: number;
     modelStatus?: string;
     modelTokens?: number;
@@ -64,6 +65,7 @@ export class ProductError extends Error {
       quotaMs?: number;
       transcriptMs?: number;
       modelAttempts?: number;
+      attemptedModel?: string;
       transcriptRetries?: number;
       summaryRetries?: number;
       providerStatus?: number;
@@ -84,33 +86,18 @@ export class SummaryService {
     rawInput: unknown,
     requestOptions: SummaryRequestOptions = {},
   ): Promise<SummarizeResponse> {
-    const parsed = summarizeRequestSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new ProductError(400, 'INVALID_REQUEST', issue?.message ?? 'Invalid request.');
-    }
-
-    let videoId: string;
-    try {
-      videoId = extractVideoId(parsed.data.url);
-    } catch (error) {
-      throw new ProductError(
-        400,
-        'INVALID_YOUTUBE_URL',
-        error instanceof Error ? error.message : 'Invalid YouTube URL.',
-      );
-    }
+    const { input, videoId } = parseSummaryRequest(rawInput);
 
     const identity: SummaryCacheIdentity = {
       videoId,
-      language: parsed.data.language,
+      language: input.language,
       model: this.options.summaryModel,
       promptVersion: this.options.summaryPromptVersion,
     };
     const key = summaryCacheKey(identity);
     const { context, dispose } = createRequestContext(this.options.timeoutMs);
     try {
-      if (!parsed.data.regenerate) {
+      if (!input.regenerate) {
         markStage(context, 'summary-cache-read');
         const cached = await this.readSavedSummary(identity, context);
         if (cached) {
@@ -139,7 +126,7 @@ export class SummaryService {
         }
       }
 
-      const pending = this.generateAndSave(parsed.data, videoId, identity, requestOptions, context);
+      const pending = this.generateAndSave(input, videoId, identity, requestOptions, context);
       this.inFlight.set(key, pending);
       try {
         const result = await pending;
@@ -153,6 +140,7 @@ export class SummaryService {
           retries: result.retries,
           retryReason: context.retryReason,
           modelAttempts: context.modelAttempts,
+          attemptedModel: context.attemptedModel,
           providerStatus: context.providerStatus,
           modelStatus: context.modelStatus,
           modelTokens: context.modelTokens,
@@ -180,6 +168,7 @@ export class SummaryService {
             quotaMs: context.quotaMs,
             transcriptMs: context.transcriptMs,
             modelAttempts: context.modelAttempts,
+            attemptedModel: context.attemptedModel,
             transcriptRetries: context.transcriptRetries,
             summaryRetries: context.summaryRetries,
             providerStatus: error.diagnostics?.providerStatus ?? context.providerStatus,
@@ -286,6 +275,29 @@ export class SummaryService {
       if (requestTimedOut(error, context)) requestOptions.waitUntil?.(write.catch(() => undefined));
     }
     return response;
+  }
+}
+
+export function parseSummaryRequest(rawInput: unknown): {
+  input: SummarizeRequest;
+  videoId: string;
+} {
+  const parsed = summarizeRequestSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new ProductError(
+      400,
+      'INVALID_REQUEST',
+      parsed.error.issues[0]?.message ?? 'Invalid request.',
+    );
+  }
+  try {
+    return { input: parsed.data, videoId: extractVideoId(parsed.data.url) };
+  } catch (error) {
+    throw new ProductError(
+      400,
+      'INVALID_YOUTUBE_URL',
+      error instanceof Error ? error.message : 'Invalid YouTube URL.',
+    );
   }
 }
 

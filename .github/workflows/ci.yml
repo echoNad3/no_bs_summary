@@ -34,6 +34,8 @@ jobs:
 
       - run: npm run smoke:a11y
 
+      - run: npm run smoke:update
+
       - run: npm run smoke:extension
 
       - run: npm run smoke:extension-storage

@@ -163,7 +163,7 @@ export type GeminiCreateFn = (
 
 function thinkingConfig(model: string): GeminiCreateParams['generation_config'] {
   return {
-    thinking_level: model === 'gemini-3.5-flash-lite' ? 'medium' : 'low',
+    thinking_level: model === DEFAULT_GEMINI_MODEL ? 'medium' : 'low',
     max_output_tokens: MAX_OUTPUT_TOKENS,
   };
 }
@@ -278,8 +278,6 @@ export class GeminiSummaryProvider implements SummaryProvider {
       stream: false,
       store: false,
       system_instruction: SYSTEM_INSTRUCTION,
-      // Low thinking gives the source-coverage plan room while retaining the
-      // same bounded, stateless Interactions request and two-call limit.
       generation_config: thinkingConfig(this.model),
       response_format: {
         type: 'text',
@@ -298,6 +296,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
       ]);
       const options: GeminiCreateOptions = { fetchOptions: { signal }, maxRetries: 0 };
       ctx.modelAttempts += 1;
+      ctx.attemptedModel = input.model;
       return withinDeadline(this.create(input, options), { ...ctx, signal, deadlineAt });
     };
 
