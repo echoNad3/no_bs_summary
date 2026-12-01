@@ -254,7 +254,18 @@ function startsLikeBadReason(text: string): boolean {
 }
 
 function hasRepeatedWord(text: string): boolean {
-  return /\b([\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*)\s+\1\b/iu.test(text);
+  return [...text.matchAll(/\b([\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*)\s+(\1)\b/giu)].some((match) => {
+    // A name can end in a spelled-out number right before a duration:
+    // “Thing Two two months ago”. This is a name followed by a time phrase.
+    const before = text.slice(0, match.index);
+    const after = text.slice(match.index + match[0].length);
+    return !(
+      /\b\p{Lu}[\p{L}'’-]*\s+$/u.test(before) &&
+      /^(?:One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|Eleven|Twelve)$/u.test(match[1]!) &&
+      match[2] === match[1]!.toLowerCase() &&
+      /^\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b/iu.test(after)
+    );
+  });
 }
 
 function containsVagueReason(text: string): boolean {

@@ -244,6 +244,13 @@ export function prepareFactSource(blocks: string[]) {
     hints: qualificationIds(included, false),
     onlineDispute,
     outcomes,
+    legalOutcomes: included
+      .filter(({ text }) =>
+        /\b(?:conviction|charges?)\s+(?:(?:was|were|be|being)\s+)?(?:expunged|dismissed|vacated|overturned)\b|\b(?:sentenced to|received)\s+[^.!?]{1,28}\b(?:probation|prison)\b/iu.test(
+          text,
+        ),
+      )
+      .map(({ id }) => id),
   };
 }
 
@@ -252,6 +259,10 @@ const DISPUTE_OUTCOME =
 
 const CLINICAL_SPECULATION =
   /\b(?:mental[- ]health crisis|manic(?: episode)?|psychosis|psychotic|schizophreni\w*|bipolar(?: disorder)?|mental breakdown)\b/iu;
+const UNSOURCED_MENTAL_STATE_REACTION =
+  /,\s*(?:prompting|raising|sparking|drawing) (?:widespread|public|online|fan) concern(?:s)? (?:over|about|regarding) (?:his|her|their) (?:current )?mental (?:state|health)\b[^.!?]*/giu;
+const REPORTED_MENTAL_STATE_REACTION =
+  /\b(?:widespread|public|online|fan) concern(?:s)? (?:over|about|regarding) (?:his|her|their) (?:current )?mental (?:state|health)\b/iu;
 const SPECULATIVE_SUFFIX =
   /(?:,\s*(?:and\s+)?|\s+and\s+)(?:claiming|suggesting|saying|adding|speculating|alleging|believing|suspecting|implying|blaming|claimed|suggested|said|alleged|speculated)\b/giu;
 
@@ -285,23 +296,28 @@ const NUMBER_WORDS = [
 ];
 
 function cleanUnsupportedDate(text: string, evidence: string): string {
-  const openingDate = RELATIVE_DATE.exec(text);
-  if (openingDate?.index === 0) {
-    const comma = text.indexOf(',');
-    const count = NUMBER_WORDS.indexOf(openingDate[1]!.toLowerCase());
-    const amount = count < 0 ? Number(openingDate[1]) : count;
-    const unit = openingDate[2]!.toLowerCase().replace(/s$/u, '');
-    const direction = openingDate[3]!.toLowerCase() === 'after' ? 'after' : 'before|prior to';
-    const sourceDate = new RegExp(
-      `\\b(?:${amount}${NUMBER_WORDS[amount] ? `|${NUMBER_WORDS[amount]}` : ''}) ${unit}s? (?:${direction})\\b`,
-      'iu',
-    );
-    if (comma >= 0 && comma < 65 && !sourceDate.test(evidence))
-      text = text
-        .slice(comma + 1)
-        .trimStart()
-        .replace(/^\p{Ll}/u, (letter) => letter.toUpperCase());
-  }
+  const date = RELATIVE_DATE.exec(text);
+  if (!date) return text;
+  const count = NUMBER_WORDS.indexOf(date[1]!.toLowerCase());
+  const amount = count < 0 ? Number(date[1]) : count;
+  const unit = date[2]!.toLowerCase().replace(/s$/u, '');
+  const direction = date[3]!.toLowerCase() === 'after' ? 'after' : 'before|prior to';
+  const sourceDate = new RegExp(
+    `\\b(?:${amount}${NUMBER_WORDS[amount] ? `|${NUMBER_WORDS[amount]}` : ''}) ${unit}s? (?:${direction})\\b`,
+    'iu',
+  );
+  if (sourceDate.test(evidence)) return text;
+  const comma = text.indexOf(',');
+  if (date.index === 0 && comma >= 0 && comma < 65)
+    return text
+      .slice(comma + 1)
+      .trimStart()
+      .replace(/^\p{Ll}/u, (letter) => letter.toUpperCase());
+  // Only strip a standalone trailing time phrase. A conjunction or a second
+  // sentence may describe a substantive event that needs its original words.
+  const suffix = /^ [\p{L}\p{N}'’ -]{1,48}([.!?])$/u.exec(text.slice(date.index + date[0].length));
+  if (date.index > 0 && suffix && !/\b(?:and|but|which|when)\b/iu.test(suffix[0]))
+    return text.slice(0, date.index).trimEnd().replace(/,$/u, '') + suffix[1];
   return text;
 }
 
@@ -314,10 +330,57 @@ function keepSeparateUnfollows(text: string, evidence: string): string {
     );
   if (!separate) return text;
   const name = separate[1]!.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  return text.replace(/\b(?:team|crew)\b[^.!?]{0,60}\bunfollowed\b[^.!?]+/giu, (clause) =>
+  return text.replace(/\b(?:team|crew)\b[^.!?]{0,60}\bunfollow(?:ed|ing)\b[^.!?]+/giu, (clause) =>
     clause
-      .replace(new RegExp(`(unfollowed )(?:both )?${name} and (?!then\\b)`, 'iu'), '$1')
-      .replace(new RegExp(`(unfollowed )(?:both )?([^,;.!?]{1,32}?) and ${name}\\b`, 'iu'), '$1$2'),
+      .replace(new RegExp(`(unfollow(?:ed|ing) )(?:both )?${name} and (?!then\\b)`, 'iu'), '$1')
+      .replace(
+        new RegExp(`(unfollow(?:ed|ing) )(?:both )?([^,;.!?]{1,32}?) and ${name}\\b`, 'iu'),
+        '$1$2',
+      ),
+  );
+}
+
+function keepReportedInvestment(text: string, evidence: string): string {
+  const vague =
+    /\b(invest(?:ed|ing|s) )millions( of dollars)? (?:in|into) (?:the )?([\p{Lu}][\p{L}'’-]+ [\p{Lu}][\p{L}'’-]+)/u.exec(
+      text,
+    );
+  if (!vague) return text;
+  const target = vague[3]!.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const reported = new RegExp(
+    `\\binvest(?:ed|ing|s) ((?:(?:about|around|over|at least|up to|more than) )?[$€£]?\\d+(?:\\.\\d+)? (?:million|billion)(?: (?:dollars|euros|pounds))?) (?:in|into) (?:the )?${target}\\b`,
+    'giu',
+  );
+  const amounts = [...new Set([...evidence.matchAll(reported)].map((match) => match[1]!))];
+  if (amounts.length !== 1) return text;
+  const amount = amounts[0]!;
+  const start = vague.index + vague[1]!.length;
+  const end = start + 'millions'.length + (vague[2]?.length ?? 0);
+  const currency = /[$€£]|dollars|euros|pounds/iu.test(amount) || !vague[2] ? '' : ' dollars';
+  return text.slice(0, start) + amount + currency + text.slice(end);
+}
+
+function keepSourcedNames(text: string, evidence: string, source: string): string {
+  // Only shorten an unsupported expansion when the evidence actually uses the
+  // surname on its own as a person. Keep sourced given names, titles and names
+  // with uncertain matches for the normal evidence checks.
+  return text.replace(
+    /(?<![\p{L}\p{N}'’.-])(\p{Lu}\p{Ll}+) (\p{Lu}[\p{L}'’-]+)(?![\p{L}\p{N}])/gu,
+    (name, given: string, surname: string) => {
+      if (
+        source.includes(name.toLowerCase()) ||
+        /^(?:The|An|In|On|By|At|As|For|From|With|Over|Only|Even|But|To|After|Before|Both|President|Senator|Representative|Congressman|Congresswoman|Governor|Mayor|Judge|Justice|Doctor|Professor|Minister|Ambassador|Captain|Officer|Detective|General|Coach|King|Queen|Prince|Princess|Saint|Pope|Father|Sister|Brother|Uncle|Aunt|Former|Major|Little|Young)$/u.test(
+          given,
+        )
+      )
+        return name;
+      const last = surname.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+      const reference = new RegExp(
+        `(?<![\\p{L}'’-])${last}(?=,?\\s+(?:said|says|told|asked|denied|argued|announced|wrote|posted)\\b)|\\b\\p{Lu}[\\p{L}'’-]+ (?:and|or) ${last}(?![\\p{L}'’-])`,
+        'u',
+      );
+      return reference.test(evidence) ? surname : name;
+    },
   );
 }
 
@@ -332,6 +395,7 @@ export function assembleFactCards(
       `Fact cards are invalid: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`,
     );
   const value = parsed.data;
+  const sourceWordCount = countWords(blocks.join(' '));
   // Unlabelled clips in personal online disputes cannot establish who made a
   // speculative clinical assessment. Retain the independent reported action.
   const personalDispute =
@@ -339,6 +403,11 @@ export function assembleFactCards(
     value.content_type !== 'news_roundup' &&
     prepared.onlineDispute;
   if (personalDispute) {
+    value.qualifications = value.qualifications.flatMap((qualification) => {
+      if (!CLINICAL_SPECULATION.test(qualification.text)) return [qualification];
+      const text = removeClinicalSpeculation(qualification.text);
+      return text ? [{ ...qualification, text }] : [];
+    });
     for (const topic of value.topics) {
       if (!CLINICAL_SPECULATION.test(topic.text)) continue;
       const text = removeClinicalSpeculation(topic.text);
@@ -364,10 +433,6 @@ export function assembleFactCards(
       }
       topic.text = text;
     }
-    if (value.qualifications.some((q) => CLINICAL_SPECULATION.test(q.text)))
-      throw new SummaryValidationError(
-        'A qualification includes unverified clinical speculation. Retain the actual denial or evidence limitation only.',
-      );
   }
   // Joining independently generated cards must never run two sentences together.
   // Formatting only: preserve words, names, numbers and qualifications verbatim.
@@ -397,6 +462,16 @@ export function assembleFactCards(
     for (const topic of value.topics) topic.coverage_group_id = primary.id;
   }
   const fragments = new Map(prepared.fragments.map((fragment) => [fragment.id, fragment]));
+  const roundupSource = value.content_type === 'news_roundup' ? blocks.join(' ').toLowerCase() : '';
+  const textFromFragments = (ids: number[]) =>
+    [...new Set(ids)]
+      .sort((a, b) => a - b)
+      .filter((id) => fragments.has(id))
+      .map(
+        (id, index, ordered) =>
+          (index > 0 && id > ordered[index - 1]! + 1 ? '. ' : '') + fragments.get(id)!.text,
+      )
+      .join(' ');
   const reference = (id: number) => {
     const fragment = fragments.get(id);
     if (!fragment)
@@ -404,8 +479,38 @@ export function assembleFactCards(
     return { passage: fragment.passage, quote: fragment.text, statement_id: id };
   };
   for (const topic of value.topics) {
-    const evidence = topic.evidence.map((id) => fragments.get(id)?.text ?? '').join(' ');
+    const evidence = textFromFragments(topic.evidence);
     topic.text = keepSeparateUnfollows(cleanUnsupportedDate(topic.text, evidence), evidence);
+    if (personalDispute) {
+      const nearby = textFromFragments(topic.evidence.flatMap((id) => [id - 1, id, id + 1]));
+      topic.text = keepReportedInvestment(topic.text, nearby);
+      if (!REPORTED_MENTAL_STATE_REACTION.test(nearby))
+        topic.text = topic.text.replace(UNSOURCED_MENTAL_STATE_REACTION, '');
+      if (/\bconnections?\b/iu.test(nearby) && !/\bwi[ -]?fi\b/iu.test(nearby))
+        topic.text = topic.text.replace(
+          /\bnetwork wi[ -]?fi connections?\b/giu,
+          'network connections',
+        );
+      if (/\bencourag\w*\b/iu.test(nearby) && !/\b(?:coerc|forc|pressure)\w*\b/iu.test(nearby)) {
+        topic.text = topic.text
+          .replace(/\bcoercing (him|her|them) into\b/giu, 'encouraging $1 to engage in')
+          .replace(/\bcoerced (him|her|them) into\b/giu, 'encouraged $1 to engage in');
+      }
+    }
+    if (roundupSource) {
+      topic.text = keepSourcedNames(topic.text, evidence, roundupSource);
+      topic.label = keepSourcedNames(topic.label, evidence, roundupSource);
+    }
+  }
+  if (roundupSource) {
+    for (const group of value.coverage_groups) {
+      const evidence = textFromFragments(
+        value.topics
+          .filter((topic) => topic.coverage_group_id === group.id)
+          .flatMap((t) => t.evidence),
+      );
+      group.subject = keepSourcedNames(group.subject, evidence, roundupSource);
+    }
   }
   value.qualifications.forEach((q) => reference(q.evidence));
   const issues: string[] = [];
@@ -420,12 +525,31 @@ export function assembleFactCards(
       issues.push(
         `Qualification for topic ${qualification.topic_id} copies first-person source commentary. State its actual qualification in third person, e.g. the host notes this remains unconfirmed speculation; preserve its scope and evidence ID.`,
       );
+    if (
+      /\b(?:no|zero|without) (?:[\p{L}-]+ ){0,3}(?:proof|evidence) (?:for|of|to support) (?:that|this|it)(?: (?:at all|whatsoever))?[.!?]["'’”)]?$/iu.test(
+        qualification.text,
+      )
+    )
+      issues.push(
+        `Qualification for topic ${qualification.topic_id} must name the exact claim the speaker says has no evidence. Check S${qualification.evidence} and its preceding context. Do not copy a source pronoun such as "that" or attach the caveat to a different claim.`,
+      );
     const topic = value.topics.find((t) => t.id === qualification.topic_id)!;
     const groupTopics = value.topics.filter((t) => t.coverage_group_id === topic.coverage_group_id);
     const groupEvidence = groupTopics.flatMap((t) => t.evidence);
+    // A long tutorial can explain a tool and revisit its setup troubleshooting
+    // a few minutes later. Material denials still use the local source boundary.
+    const scopePadding =
+      value.content_type === 'lesson' &&
+      sourceWordCount >= 6000 &&
+      /\b(?:install|installation|setup|path variable|command line|terminal)\b/iu.test(
+        qualification.text,
+      ) &&
+      !prepared.required.some((id) => Math.abs(id - qualification.evidence) <= 1)
+        ? 12
+        : 1;
     if (
-      qualification.evidence < Math.min(...groupEvidence) - 1 ||
-      qualification.evidence > Math.max(...groupEvidence) + 1
+      qualification.evidence < Math.min(...groupEvidence) - scopePadding ||
+      qualification.evidence > Math.max(...groupEvidence) + scopePadding
     )
       issues.push(
         `Qualification for topic ${topic.id} belongs outside its story's cited source range. Attach it to the correct story and fact.`,
@@ -440,6 +564,13 @@ export function assembleFactCards(
     ]
       .map((i) => fragments.get(i)?.text ?? '')
       .join(' ');
+    if (
+      personalDispute &&
+      /^the burden of proof\b/iu.test(qualification.text) &&
+      /\boffered no (?:concrete )?(?:proof|evidence)\b/iu.test(localContext) &&
+      /\bburden of proof\b[^.!?]{0,55}\baccuser\b/iu.test(localContext)
+    )
+      qualification.text = 'A commentator says no proof was offered for the allegation.';
     const citedContext = [
       ...groupEvidence,
       qualification.evidence - 1,
@@ -448,6 +579,8 @@ export function assembleFactCards(
     ]
       .map((i) => fragments.get(i)?.text ?? '')
       .join(' ');
+    if (roundupSource)
+      qualification.text = keepSourcedNames(qualification.text, localContext, roundupSource);
     for (const [name, surname] of qualification.text.matchAll(
       /\b\p{Lu}[\p{L}'’-]+ (\p{Lu}[\p{L}'’-]+)\b/gu,
     )) {
@@ -492,7 +625,20 @@ export function assembleFactCards(
     if (value.excluded.some((span) => required >= span.start && required <= span.end)) continue;
     // A statement can wrap the 40-word boundary. A qualification may cite its
     // adjacent fragment, but a caveat elsewhere in the source cannot cover it.
-    if (!value.qualifications.some((q) => Math.abs(q.evidence - required) <= 1))
+    const nearby = value.qualifications.filter((q) => Math.abs(q.evidence - required) <= 1);
+    const authenticityDispute = /\bdisputed the authenticity\b/iu.test(
+      fragments.get(required)!.text,
+    );
+    if (
+      authenticityDispute &&
+      !nearby.some((q) =>
+        /\b(?:authentic\w*|genuin\w*|real|fake|forged|fabricat\w*|doctored)\b/iu.test(q.text),
+      )
+    )
+      issues.push(
+        `Keep the reported dispute over authenticity at S${required}, with its actor and the item disputed. An adjacent denial about a different subject does not cover it.`,
+      );
+    else if (!nearby.length)
       issues.push(
         `Preserve the explicit denial, uncertainty or evidence limitation around S${required} as a qualification with its original source ID and the correct actor/scope. Do not replace it with reactions or a different caveat.`,
       );
@@ -558,7 +704,7 @@ export function assembleFactCards(
   };
   const paragraphs = paragraphCount(
     value.coverage_groups.length,
-    countWords(blocks.join(' ')),
+    sourceWordCount,
     value.content_type === 'lesson' ? value.topics.length : 0,
   );
   let groups = regroup(weighted, paragraphs);
@@ -626,6 +772,16 @@ export function applyFactCompression(
     );
   return {
     ...original,
-    topics: original.topics.map((topic) => ({ ...topic, ...changes.get(topic.id)! })),
+    topics: original.topics.map((topic) => {
+      const change = changes.get(topic.id)!;
+      // Shortening can leave orphan letters glued to a finished sentence.
+      // Retain dotted code names and filenames already present in the card.
+      const dangling = /(\p{Ll}{4,}[.!?])[a-z]{1,3}\.?$/u.exec(change.text);
+      const text =
+        dangling && !topic.text.includes(dangling[0].replace(/\.$/u, ''))
+          ? change.text.slice(0, dangling.index + dangling[1]!.length)
+          : change.text;
+      return { ...topic, ...change, text };
+    }),
   };
 }

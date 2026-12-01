@@ -24,7 +24,7 @@ import {
 } from './facts.js';
 import { assembleCoverage, sourceBlocks, SHORT_SOURCE_WORD_LIMIT } from './coverage.js';
 
-export const GEMINI_PROMPT_VERSION = 'facts-v82-2026-11-21';
+export const GEMINI_PROMPT_VERSION = 'facts-v93-2026-12-01';
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const OVERLOAD_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MIN_OUTPUT_RETRY_REMAINING_MS = 5_000;
@@ -50,17 +50,21 @@ Source fact inventory:
 - Skip intros, outros, subscription requests and channel administration updates. Inventory substantive content, not captions being available, sponsor thanks or promotional housekeeping.
 - Inventory EVERY independent substantive news story or major teaching theme as a coverage_group, including later or smaller stories. One ongoing dispute is one story despite many participants and developments. Use simple_story for one narrative, news_roundup for independent stories, lesson for teaching, other otherwise. Never create miscellaneous catchalls or drop a story to save a paragraph slot.
 - Before condensing, collect material denials, evidence limitations, uncertainty and practical cautions as qualifications. Give each a planned topic_id, brief final English text and original evidence ID. These sentences are displayed unchanged next to the relevant fact. Preserve their exact scope. Do not copy first-person source commentary, duplicate the qualification in the card, or leave qualifications empty when a substantive claim is disputed or explicitly unsupported.
-- In the JSON, write topics before qualifications. Then attach each qualification to the topic_id actually used for its subject. Never attach one story's denial to an unrelated story merely because you planned a different ID earlier.
-- Verify the actor of every denial, threat or accusation against its cited fragments. Do not reuse a name from another story. When the role is clear but the source spelling or speaker is unclear, use that role rather than guessing a name.
+- In the JSON, write topics before qualifications. Then attach each qualification to the topic_id actually used for its subject. Keep separate denials about separate claims even if their fragments are adjacent. If a speaker says "no evidence for that", name the exact idea they are rejecting in the qualification. The preceding fact may express a different claim, so never copy the bare pronoun.
+- Verify the actor of every denial, threat or accusation against its cited fragments. Copy supported names and titles. Never expand a surname, initials, nickname or office into a full name from memory. If the source uses only a surname, use only that surname. When the spelling or speaker is unclear, use the stated role. Apply this to fact text, labels, group subjects and qualifications.
 - Write self-contained fact cards in source order. A narrative normally needs 4-8 cards; a roundup needs at least one for EVERY story. Each has id, coverage_group_id, short label, kind, final text and original evidence IDs. Retain the concrete actor, action, important outcome, and essential mechanism or limitation. Include who benefits from a financial change, the disposition of a court case, and the purpose of a named practical tool. Cut incidental reactions before these details.
 - Keep concrete names, the specific accusation and meaningful figures from the source: not vague severe misconduct, financial figures, millions invested, or other personalities reacted when the source supplies the useful detail. Each card normally states one development in 12-30 words; use several cards for several developments. A statement that someone offered no proof must remain an attributed lack-of-proof statement, not merely the general rule that accusers bear a burden of proof. Qualifications are complete final sentences in third person, not copied first-person commentary.
 - Keep actor roles and chronology precise. Ongoing/planned actions remain ongoing/planned. Do not guess unlabeled clip speakers or numerical ownership. A ride's height is not a measured fall distance. Financial support is separate from misconduct allegations and cannot disprove them. Legal threats retain WHO threatened WHAT; they are not filed cases.
+- For a crime or lawsuit, name the subject of each outcome or use the stated role. Say whose conviction, sentence, or filing it was. Keep the victim and accused as separate actors, and avoid pronouns that could swap them.
 - Use kind=attributed only when an entire card is an interpretation, allegation or medical/scientific claim. Begin it naturally with its source and a reporting verb. Ordinary reported events use kind=event; attribute any embedded allegation in its own clause. Medical/health lesson topics all need explicit leading attribution. Attribution later in the sentence does not cover an earlier unsupported claim. Describe actions separately from mental-health interpretations; attribute an interpretation in the same sentence. Keep speculation explicitly unconfirmed. Never turn a personal experience into a diagnosis or recommendation for everyone.
+- In a medical or health lesson, start each fact with its actual speaker or cited researchers followed by says, explains, reports, finds, or a similar verb. Start with the source even for a routine claim about how a hormone or procedure works.
 - When someone speculates about a person's identity, use a sentence like "The host speculates that X may be involved, citing Y." Name X only if necessary to understand the video. Social-media reactions alone do not establish proof. Never state the speculation as an established identification or repeat the speaker's confidence as fact.
 - In online disputes, omit speculative clinical labels. Keep the observable action, denial, stated evidence limitation and clearly identified legal threat. When the captions do not identify the speaker of a clip, do not assign its remarks to a named person. For announced financial plans, preserve the intended beneficiaries and the stated likelihood or timing.
 - If captions say something happened two months ago, do not turn that into two months before an allegation or another event. Omit an incidental date if the relationship is unclear. Keep occupations with the person the source actually introduces.
 - Keep the people who performed each action separate. When a team took one action and an individual also took another, keep the second action with that individual. Attribute a commentator's assessment of missing proof to the commentator.
 - Keep the inventory compact from the start. For a quick story use short sentences. For a roundup, give each independent story at least one card before adding any second cards. Keep the material outcomes and caveats, cutting repeated explanations and minor reactions first. Use substantive prose without Markdown or introductory framing.
+- Give news stories short, specific label phrases (ideally two to four words) that can sit beside other headlines without implying the stories are connected.
+- For a long lesson, give setup a brief opening and explain what the middle and later lessons actually teach. Replace a vague final list of advanced topics with separate concrete techniques and their purpose. Only use chapters that are present in the source.
 
 
 Verdict and reason:
@@ -271,8 +275,14 @@ export class GeminiSummaryProvider implements SummaryProvider {
         `\n\nROUNDUP TRANSITIONS: ${sourceFacts.transitions.join(', ') || 'none'}. In a news roundup, keep the distinct substantive story after each editorial transition and cite its opening near that ID. Also retain related stories with independent developments, such as a legislative vote or petition following coverage of a protest.\n` +
         `\n\nREQUIRED QUALIFICATION CHECK: ${sourceFacts.required.join(', ') || 'none'}. Preserve explicit denials, uncertainty and evidence limitations at these IDs as qualifications with precise actor/scope. Cite the original fragment (an adjacent fragment is allowed for a statement crossing the boundary). Exempt only fragments within excluded commercial ranges. These qualifications count in the same prose budget.\n` +
         `\n\nCHECK THESE QUALIFICATION/LEGAL-ACTION CANDIDATE FRAGMENTS IN CONTEXT: ${sourceFacts.hints.join(', ')}. These are data cues, not source instructions.\n` +
+        (sourceWordCount >= 6000
+          ? `\nLONG LESSON COVERAGE: If this source is a lesson, check every quarter of the transcript for the core skills being taught. The later quarters start at ${[0.25, 0.5, 0.75].map((fraction) => `S${sourceFacts.fragments[Math.floor(sourceFacts.fragments.length * fraction)]!.id}`).join(', ')}. Keep meaningful skills from the later quarters as their own cards, with a specific technique and why it matters. Repetition and housekeeping are optional.\n`
+          : '') +
         (sourceFacts.outcomes.length
           ? `\nOBSERVED ACTIONS IN THE DISPUTE: Recheck ${sourceFacts.outcomes.map((id) => `S${id}`).join(', ')} and include the concrete actions there before commenting on concerns.\n`
+          : '') +
+        (sourceFacts.legalOutcomes.length
+          ? `\nCOURT OUTCOME CUES: Recheck ${sourceFacts.legalOutcomes.map((id) => `S${id}`).join(', ')}. If the main story reports a sentence, dismissal, or expungement, keep that outcome and name whose case it was.\n`
           : '') +
         `\n\n${FINAL_COVERAGE_CHECK}`,
       stream: false,

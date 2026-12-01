@@ -338,6 +338,10 @@ describe('quoted source coverage', () => {
     'The host argues that evidence is insufficient.',
     'The cited research suggests a tentative explanation.',
     'Recent scientific studies demonstrate a tentative effect.',
+    'The host outlines a possible mechanism.',
+    'The host cites research showing a possible effect.',
+    'Dahl and colleagues review how the mechanism might work.',
+    "Dahl and colleagues' research review indicates a tentative finding.",
   ])('keeps natural attribution without injecting text: %s', (text) => {
     const value = coveragePlan();
     value.topics[0]!.kind = 'attributed';
@@ -353,6 +357,10 @@ describe('quoted source coverage', () => {
     expect(() =>
       assembleCoverage(value, [source + ' A clinical study discusses hormones.']),
     ).toThrow('explicit source attribution');
+    value.topics[0]!.kind = 'attributed';
+    value.topics[0]!.text =
+      'Oxytocin promotes pair bonding, synchronizes internal states, and increases awareness.';
+    expect(() => assembleCoverage(value, [source])).toThrow('explicit source attribution');
     value.topics.forEach((t) => {
       t.text = `The cited research suggests ${t.text}`;
     });

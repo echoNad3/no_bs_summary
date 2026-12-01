@@ -414,15 +414,18 @@ export function regroup(
   splitStories = false,
 ) {
   const topics = new Map(value.topics.map((topic) => [topic.id, topic]));
+  const subjects = new Map(value.coverage_groups.map(({ id, subject }) => [id, subject]));
+  const labels = new Map(
+    value.groups.flatMap(({ label, topic_ids }) => topic_ids.map((id) => [id, label])),
+  );
   const flat = value.groups.flatMap((group) => group.topic_ids);
   const order = [...new Set(flat.map((id) => topics.get(id)!.coverage_group_id))];
   const units = order.flatMap((groupId) => {
     const ids = flat.filter((id) => topics.get(id)!.coverage_group_id === groupId);
-    if (order.length >= expected && !splitStories)
-      return [{ ids, label: value.coverage_groups.find((group) => group.id === groupId)!.subject }];
+    if (order.length >= expected && !splitStories) return [{ ids, label: subjects.get(groupId)! }];
     return ids.map((id) => ({
       ids: [id],
-      label: value.groups.find((group) => group.topic_ids.includes(id))!.label,
+      label: labels.get(id)!,
     }));
   });
   if (units.length < expected)
@@ -476,11 +479,35 @@ export function regroup(
     // worse heading than the first story's title alone.
     const fitsLabel = (label: string) =>
       label.length <= 80 && countWords(label) <= SUMMARY_LABEL_WORD_LIMIT;
-    const proposed = original
-      ? cleanLabel(original.label)
-      : joined && fitsLabel(joined)
-        ? joined
-        : (first ?? '');
+    const storyLabels = new Map<number, string>();
+    if (value.content_type === 'news_roundup') {
+      for (const id of topic_ids) {
+        const storyId = topics.get(id)!.coverage_group_id;
+        if (storyLabels.has(storyId)) continue;
+        const subject = cleanLabel(subjects.get(storyId)!);
+        const card = cleanLabel(labels.get(id)!);
+        // A story can span two paragraphs. Use the card in this paragraph
+        // when it is as concise as the title of the full story.
+        storyLabels.set(storyId, countWords(card) <= countWords(subject) ? card : subject);
+      }
+    }
+    const mixedLabels = [...new Set(storyLabels.values())].filter(Boolean);
+    const storyList = mixedLabels.join(', ');
+    const leadingStories = `${mixedLabels.slice(0, 2).join(', ')} and more`;
+    const mixedHeading =
+      mixedLabels.length === storyLabels.size && fitsLabel(storyList)
+        ? storyList
+        : mixedLabels.length > 2 && fitsLabel(leadingStories)
+          ? leadingStories
+          : 'More news';
+    const proposed =
+      storyLabels.size > 1
+        ? mixedHeading
+        : original
+          ? cleanLabel(original.label)
+          : joined && fitsLabel(joined)
+            ? joined
+            : (first ?? '');
     const words = proposed.split(/\s+/u);
     while (words.length && !fitsLabel(words.join(' '))) words.pop();
     if (/^(?:and|or|of|for|with|to)$/iu.test(words.at(-1) ?? '')) words.pop();
@@ -509,7 +536,7 @@ export function paragraphCount(
 function hasLeadingAttribution(text: string): boolean {
   // Check attribution actually displayed in prose, not a second declaration that can disagree.
   const match =
-    /^((?:[\p{L}\p{N}][\p{L}\p{N}'’.,&-]*\s+){1,10})(?:alleges|alleged|claims|claimed|denies|denied|argues|argued|reports|reported|says|said|warns|warned|explains|explained|suggests|suggested|states|stated|cautions|cautioned|recommends|recommended|notes|noted|describes|described|proposes|proposed|compares|compared|finds|found|shows|showed|show|suggest|report|argue|accuses|accused|announced|posted|wrote|requested|asked|countered|disputed|criticized|dismissed|responded|insisted|details|detailed|debates|debated|announces|points out|pointed out|point out|note|claim|describe|explain|recommend|warn|demonstrate|demonstrates|demonstrated|identify|identified|reviewed|developed|studied|speculates|speculated|attributes|attributed|interprets|interpreted|believes|believed)\b/iu.exec(
+    /^((?:[\p{L}\p{N}][\p{L}\p{N}'’.,&-]*\s+){1,10})(?:alleges|alleged|claims|claimed|denies|denied|argues|argued|reports|reported|says|said|warns|warned|explains|explained|outlines|outlined|outline|cites|cited|cite|suggests|suggested|states|stated|cautions|cautioned|recommends|recommended|notes|noted|describes|described|proposes|proposed|compares|compared|finds|found|shows|showed|show|suggest|report|argue|accuses|accused|announced|posted|wrote|requested|asked|countered|disputed|criticized|dismissed|responded|insisted|details|detailed|debates|debated|announces|points out|pointed out|point out|note|claim|describe|explain|recommend|warn|demonstrate|demonstrates|demonstrated|identify|identified|review|reviews|reviewed|indicate|indicates|indicated|conclude|concludes|concluded|documents|documented|developed|studied|speculates|speculated|attributes|attributed|interprets|interpreted|believes|believed)(?=\s)/iu.exec(
       text.trim(),
     );
   return Boolean(

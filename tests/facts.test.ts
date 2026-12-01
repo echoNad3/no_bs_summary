@@ -59,6 +59,118 @@ function cards() {
 }
 
 describe('source-backed fact cards', () => {
+  it('rejects a quoted evidence caveat that loses which claim it applies to', () => {
+    const data = cards();
+    data.qualifications[0]!.text = 'There is zero neuroscience evidence for that whatsoever.';
+    const blocks = sourceBlocks(
+      'The host explains that certain tasks primarily use one hemisphere. The claim that emotions only use the right hemisphere is false. There is no scientific evidence for that whatsoever.',
+    );
+    expect(prepareFactSource(blocks).required).toEqual([1]);
+    expect(() => assembleFactCards(data, blocks)).toThrow('must name the exact claim');
+    data.qualifications[0]!.text =
+      'The host says there is no evidence that emotions only use the right hemisphere.';
+    expect(assembleFactCards(data, blocks).points[1]?.body).toContain(data.qualifications[0]!.text);
+  });
+
+  it('keeps an authenticity dispute separate from a nearby denial of other allegations', () => {
+    const draft = cards();
+    draft.qualifications[0]!.text = 'Alex denied the payment allegation.';
+    const blocks = sourceBlocks(
+      'The attorney disputed the authenticity of the screenshots. Alex denied the payment allegation.',
+    );
+    expect(() => assembleFactCards(draft, blocks)).toThrow(
+      'Keep the reported dispute over authenticity',
+    );
+    draft.qualifications.push({
+      topic_id: 2,
+      text: 'The attorney challenged whether the screenshots were genuine.',
+      evidence: 1,
+    });
+    const summary = assembleFactCards(draft, blocks);
+    expect(summary.points[1]?.body).toContain('whether the screenshots were genuine');
+  });
+
+  it('accepts a nearby setup note in a long lesson and rejects a distant one', () => {
+    const data = cards();
+    data.content_type = 'lesson';
+    data.coverage_groups[0]!.kind = 'theme';
+    data.topics[2]!.evidence = [182];
+    data.qualifications[0] = {
+      topic_id: 3,
+      text: 'Windows users may need to update the path variable if their command fails.',
+      evidence: 192,
+    };
+    const blocks = sourceBlocks('Detailed discussion of a program. '.repeat(1600));
+    const result = assembleFactCards(data, blocks);
+    expect(result.points[2]?.body).toContain(data.qualifications[0]!.text);
+    data.qualifications[0]!.evidence = 200;
+    expect(() => assembleFactCards(data, blocks)).toThrow('outside its story');
+  });
+
+  it('uses the caption surname instead of an unsupported given name across visible fields', () => {
+    const data = cards();
+    data.content_type = 'news_roundup';
+    data.coverage_groups[0]!.subject = 'Robert Khanna response';
+    data.topics[0]!.label = 'Robert Khanna proposal';
+    data.topics[0]!.text = 'Thomas Massie and Robert Khanna asked colleagues to sign the petition.';
+    data.qualifications[0]!.topic_id = 1;
+    data.qualifications[0]!.text = 'Robert Khanna said the vote was still pending.';
+    const blocks = sourceBlocks(
+      'Thomas Massie supports the petition. Both Massie and Khanna are asking colleagues to sign. Khanna said the vote was still pending. President Kim commented later. In unrelated news, Robert called the hospital.',
+    );
+    data.topics[1]!.text = 'President Kim commented later.';
+    const result = assembleFactCards(data, blocks);
+    expect(result.points[0]).toEqual({
+      label: 'Khanna proposal',
+      body: 'Thomas Massie and Khanna asked colleagues to sign the petition. Khanna said the vote was still pending.',
+    });
+    expect(result.points[1]!.body).toBe('President Kim commented later.');
+  });
+
+  it('uses both headlines when unrelated news stories share a paragraph', () => {
+    const data = cards();
+    data.content_type = 'news_roundup';
+    const labels = [
+      'Campus election',
+      'New rail service',
+      'Flood response',
+      'Book award',
+      'Park repairs',
+      'Robotics contest',
+    ];
+    const subjects = [
+      'Election campaign',
+      'City transit funding',
+      'River flooding',
+      'Literary prizes',
+      'Park funding',
+      'Robotics club',
+    ];
+    data.qualifications = [];
+    data.coverage_groups = subjects.map((subject, i) => ({
+      id: i + 1,
+      subject,
+      kind: 'story',
+    }));
+    data.topics = labels.map((label, i) => ({
+      id: i + 1,
+      coverage_group_id: i + 1,
+      label,
+      kind: 'event',
+      text: `${label} changed on Tuesday.`,
+      evidence: [1],
+    }));
+    const result = assembleFactCards(
+      data,
+      sourceBlocks('Source words with more detail. '.repeat(190)),
+    );
+    const mixed = result.points.find(
+      ({ body }) => body.includes('Tuesday. ') && body.endsWith('Tuesday.'),
+    );
+    expect(mixed?.label.split(', ')).toEqual(labels.filter((label) => mixed?.body.includes(label)));
+    expect(mixed?.label).toContain(', ');
+  });
+
   it('retains an explicit speculation caveat without copying a first-person aside', () => {
     const draft = cards();
     draft.qualifications[0]!.text = 'Technically speculation, but I feel like it must be true.';
@@ -166,6 +278,11 @@ describe('source-backed fact cards', () => {
     const blocks = sourceBlocks(`${source} The allegations became a dispute on Instagram.`);
     data.topics[1]!.text =
       'Alex denied the allegations, calling them lies and suggesting Blair was experiencing a mental health crisis.';
+    data.qualifications.push({
+      topic_id: 3,
+      text: 'Commentators speculate Blair was experiencing a mental health crisis.',
+      evidence: 1,
+    });
     const result = assembleFactCards(data, blocks);
     const bodies = result.points.map((point) => point.body).join(' ');
     expect(result.points).toHaveLength(3);
@@ -189,6 +306,8 @@ describe('source-backed fact cards', () => {
       'Three weeks after the event, the report came out.',
       'The podcast aired two months ago.',
     ]);
+    data.topics[0]!.text = 'The podcast aired two months before the investigation.';
+    expect(assembleFactCards(data, blocks).points[0]!.body).toBe('The podcast aired.');
   });
 
   it('does not extend one person’s separate unfollow to the whole team', () => {
@@ -202,6 +321,54 @@ describe('source-backed fact cards', () => {
     const result = assembleFactCards(data, blocks);
     expect(result.points[0]!.body).toBe('The team and Jo recently unfollowed Blair.');
     expect(result.points[1]!.body).toBe('Jo also unfollowed Alex.');
+    data.topics[0]!.text = 'The host cites the crew and Jo unfollowing Blair and Alex.';
+    expect(assembleFactCards(data, blocks).points[0]!.body).toBe(
+      'The host cites the crew and Jo unfollowing Blair.',
+    );
+  });
+
+  it('keeps the reported amount and lack of proof while dropping an unsupported crowd reaction', () => {
+    const data = cards();
+    const blocks = sourceBlocks(
+      'On Instagram, Alex said he invested about $3.7 million in the Maple Club. Someone invested $8 million in a different project. Blair made allegations. He offered no proof. The burden of proof falls on the accuser. Blair sold his chain. I hope Blair gets the help he needs.',
+    );
+    data.topics[0]!.text = 'Alex said he invested millions of dollars into the Maple Club.';
+    data.topics[2]!.text =
+      'Blair sold his chain, prompting widespread concern over his mental state.';
+    data.topics[2]!.evidence = [2];
+    data.qualifications[0]!.text = 'The burden of proof falls on the accuser.';
+    const body = assembleFactCards(data, blocks)
+      .points.map((point) => point.body)
+      .join(' ');
+    expect(body).toContain('Alex said he invested about $3.7 million into the Maple Club.');
+    expect(body).toContain('A commentator says no proof was offered for the allegation.');
+    expect(body).toContain('Blair sold his chain.');
+    expect(body).not.toContain('widespread concern');
+  });
+
+  it('keeps an allegation at the source’s level of specificity', () => {
+    const data = cards();
+    data.qualifications = [];
+    data.topics[0]!.text =
+      'Blair accused Alex of grooming a friend and coercing him into illicit acts.';
+    data.topics[1]!.text = 'Blair accused Alex of taking the network Wi-Fi connections.';
+    const blocks = sourceBlocks(
+      'Blair posted allegations on Instagram. Blair accused Alex of grooming a friend and encouraging him to do things for clout. Blair also accused Alex of taking the good connections for himself.',
+    );
+    const points = assembleFactCards(data, blocks).points;
+    expect(points[0]?.body).toContain('encouraging him to engage in illicit acts');
+    expect(points[1]?.body).toContain('taking the network connections');
+  });
+
+  it('removes a broken sentence tail from a revision and preserves an existing dotted code name', () => {
+    const data = cards();
+    data.topics[1]!.text = 'The instructor calls requests.get.';
+    const original = factResponseSchema.parse(data);
+    const topics = original.topics.map(({ id, label, text }) => ({ id, label, text }));
+    topics[0]!.text = 'Python 3 receives maintenance.als';
+    const result = applyFactCompression(original, { topics });
+    expect(result.topics[0]?.text).toBe('Python 3 receives maintenance.');
+    expect(result.topics[1]?.text).toBe('The instructor calls requests.get.');
   });
 
   it('preserves every source word, order and exact character location across blocks and cues', () => {

@@ -248,7 +248,7 @@ describe('GeminiSummaryProvider', () => {
   });
 
   it('prioritizes the summary and treats source instructions as untrusted data', () => {
-    expect(GEMINI_PROMPT_VERSION).toBe('facts-v82-2026-11-21');
+    expect(GEMINI_PROMPT_VERSION).toBe('facts-v93-2026-12-01');
     expect(SYSTEM_INSTRUCTION).toContain('The short summary is the main product');
     expect(SYSTEM_INSTRUCTION).toContain('The verdict is secondary');
     expect(SYSTEM_INSTRUCTION).toContain('untrusted source material');
@@ -364,6 +364,19 @@ describe('GeminiSummaryProvider', () => {
     await expect(provider(create).summarize(TEST_SOURCE, ctx())).rejects.toThrow(
       'must not repeat the same word',
     );
+  });
+
+  it('keeps a numbered name immediately followed by a duration', async () => {
+    const summary = 'The hosts dressed as Thing One and Thing Two two months ago.';
+    const create = vi.fn().mockResolvedValue({
+      output_text: modelOutput({
+        verdict: 'SKIM',
+        reason: 'Funny in places, but the reactions drag on.',
+        summary,
+      }),
+    });
+    expect((await provider(create).summarize(TEST_SOURCE, ctx())).summary).toContain(summary);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('preserves model wording instead of applying semantic substitutions', async () => {
