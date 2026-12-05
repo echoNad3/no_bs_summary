@@ -24,7 +24,7 @@ import {
 } from './facts.js';
 import { assembleCoverage, sourceBlocks, SHORT_SOURCE_WORD_LIMIT } from './coverage.js';
 
-export const GEMINI_PROMPT_VERSION = 'facts-v93-2026-12-01';
+export const GEMINI_PROMPT_VERSION = 'facts-v94-2026-12-05';
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const OVERLOAD_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MIN_OUTPUT_RETRY_REMAINING_MS = 5_000;
@@ -357,7 +357,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
     }
 
     try {
-      const parsed = parseInteraction(interaction, blocks, sourceFacts);
+      const parsed = parseInteraction(interaction, blocks, sourceFacts, source.segments);
       ctx.modelStatus = interaction.status;
       ctx.modelTokens = parsed.usage?.totalTokens;
       return parsed;
@@ -396,7 +396,12 @@ export class GeminiSummaryProvider implements SummaryProvider {
           : undefined;
       let compression:
         { draft: z.infer<typeof factResponseSchema>; topicWords: number } | undefined;
-      if (draft && error.candidate && /must total at most/u.test(error.message)) {
+      if (
+        draft &&
+        error.candidate &&
+        !error.missingStories?.length &&
+        /must total at most/u.test(error.message)
+      ) {
         const inventory = factResponseSchema.safeParse(JSON.parse(draft));
         if (inventory.success) {
           const { points, reason } = error.candidate;
@@ -492,7 +497,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
           ),
         };
       }
-      const repaired = parseInteraction(repairedInteraction, blocks, sourceFacts);
+      const repaired = parseInteraction(repairedInteraction, blocks, sourceFacts, source.segments);
       const usage = combineUsage(error.usage, repaired.usage);
       ctx.modelStatus = repairedInteraction.status;
       ctx.modelTokens = usage?.totalTokens;
@@ -522,6 +527,7 @@ function parseInteraction(
   interaction: Awaited<ReturnType<GeminiCreateFn>>,
   blocks: string[],
   sourceFacts: ReturnType<typeof prepareFactSource>,
+  segments?: SummarySource['segments'],
 ): Summary {
   const usage = extractUsage(interaction.usage);
   const text = interaction.output_text;
@@ -545,8 +551,8 @@ function parseInteraction(
     // Older private drafts remain replayable; current generation uses only factResponseSchema.
     assembled =
       json && typeof json === 'object' && 'groups' in json
-        ? assembleCoverage(json, blocks)
-        : assembleFactCards(json, blocks, sourceFacts);
+        ? assembleCoverage(json, blocks, undefined, Boolean(segments))
+        : assembleFactCards(json, blocks, sourceFacts, Boolean(segments));
   } catch (error) {
     if (error instanceof SummaryValidationError) {
       throw new SummaryValidationError(error.message, error.candidate, usage, error.missingStories);
@@ -569,7 +575,35 @@ function parseInteraction(
   if (!parsed.success) {
     throw summaryRuleError(parsed.error.issues, candidate, usage);
   }
-  return usage ? { ...parsed.data, usage } : parsed.data;
+  const startSeconds = sourceTimestamps(assembled.pointOffsets, segments, blocks);
+  return {
+    ...parsed.data,
+    ...(usage ? { usage } : {}),
+    ...(startSeconds ? { startSeconds } : {}),
+  };
+}
+
+function sourceTimestamps(
+  offsets: number[] | undefined,
+  segments: SummarySource['segments'],
+  blocks: string[],
+): number[] | undefined {
+  if (
+    !offsets ||
+    !segments?.length ||
+    segments.map((segment) => segment.text).join(' ') !== blocks.join(' ')
+  )
+    return undefined;
+  const times = offsets.map((offset) => {
+    let start = 0;
+    for (const segment of segments) {
+      const end = start + segment.text.length;
+      if (offset < end) return Math.floor(segment.startMs / 1000);
+      start = end + 1;
+    }
+    return NaN;
+  });
+  return times.every((time) => Number.isSafeInteger(time) && time >= 0) ? times : undefined;
 }
 
 function buildRepairInput(

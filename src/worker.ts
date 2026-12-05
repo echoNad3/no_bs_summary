@@ -397,11 +397,15 @@ async function summarize(
   enforceSummaryRateLimit(request, deps, now());
   const input = await readJsonBody(request);
   const access: QuotaAccess = ownerAccess ? 'owner' : 'free';
-  const result = await runSummary(input, env, deps, async () => {
-    const requestTime = now();
-    const quota = await generationQuotaRequestFor(request, env, requestTime);
-    await consumeGenerationQuota(quota, env, deps, requestTime, access);
-  });
+  const result = await runSummary(
+    input,
+    env,
+    deps,
+    access,
+    (requestTime) => generationQuotaRequestFor(request, env, requestTime),
+    undefined,
+    now,
+  );
   return json(200, result, corsHeaders);
 }
 
@@ -422,19 +426,45 @@ async function runSummary(
   input: unknown,
   env: WorkerEnv,
   deps: WorkerDeps,
-  beforeGenerate: () => Promise<void>,
+  access: QuotaAccess,
+  getQuota: (requestTime: number) => GenerationQuotaRequest | Promise<GenerationQuotaRequest>,
+  onProgress?: SummaryRequestOptions['onProgress'],
+  now: () => number = Date.now,
 ): Promise<SummarizeResponse & { delivery?: { summaryCacheHit: boolean; requestMs: number } }> {
   const service = deps.service ?? getService(env);
+  const reservationId = access === 'free' ? deps.requestId : undefined;
+  let reserved = false;
   const requestOptions: SummaryRequestOptions = {
     waitUntil: deps.waitUntil,
-    beforeGenerate,
+    onProgress,
+    beforeGenerate: async () => {
+      const requestTime = now();
+      const quota = await getQuota(requestTime);
+      await consumeGenerationQuota(quota, env, deps, requestTime, access, reservationId);
+      reserved = true;
+    },
     onDiagnostic: (details) => {
       diagnostic = details;
     },
   };
   let diagnostic: Parameters<NonNullable<SummaryRequestOptions['onDiagnostic']>>[0] | undefined;
   const startedAt = Date.now();
-  const result = await service.summarize(input, requestOptions);
+  let result: SummarizeResponse;
+  try {
+    result = await service.summarize(input, requestOptions);
+  } catch (error) {
+    if (reserved && reservationId && isRefundableSummaryFailure(error)) {
+      const quota = generationQuotaClient(env, deps);
+      try {
+        await quota.refundFree?.(reservationId);
+      } catch {
+        console.error(
+          JSON.stringify({ event: 'summary_allowance_refund_failed', requestId: reservationId }),
+        );
+      }
+    }
+    throw error;
+  }
   const requestMs = Math.max(0, Date.now() - startedAt);
   if (diagnostic) {
     console.info(
@@ -444,6 +474,9 @@ async function runSummary(
         model: env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL,
         promptVersion: GEMINI_PROMPT_VERSION,
         requestMs,
+        firstAttemptSuccess: diagnostic.summaryCacheHit
+          ? undefined
+          : diagnostic.modelAttempts === 1,
         source: result.source,
         ...diagnostic,
       }),
@@ -452,6 +485,24 @@ async function runSummary(
   return diagnostic
     ? { ...result, delivery: { summaryCacheHit: diagnostic.summaryCacheHit, requestMs } }
     : result;
+}
+
+function isRefundableSummaryFailure(error: unknown): boolean {
+  if (!(error instanceof ProductError)) return false;
+  const status = error.diagnostics?.providerStatus;
+  return (
+    [
+      'TRANSCRIPT_TIMEOUT',
+      'TRANSCRIPT_CACHE_FAILED',
+      'MODEL_BUSY',
+      'MODEL_RATE_LIMITED',
+      'SUMMARY_TIMEOUT',
+      'SUMMARY_FAILED',
+      'DEADLINE_EXCEEDED',
+    ].includes(error.code) ||
+    (error.code === 'TRANSCRIPT_FAILED' &&
+      (error.diagnostics?.captionsUnavailable || status === 429 || (status ?? 0) >= 500))
+  );
 }
 
 interface SummaryJobStart {
@@ -463,7 +514,7 @@ interface SummaryJobStart {
 
 type SummaryJobState = { requestId: string; expiresAt: number } & (
   | { status: 'queued'; start: SummaryJobStart }
-  | { status: 'running'; startedAt: number }
+  | { status: 'running'; startedAt: number; stage?: 'captions' | 'writing' }
   | { status: 'done'; result: Awaited<ReturnType<typeof runSummary>> }
   | {
       status: 'failed';
@@ -511,6 +562,7 @@ async function summaryJob(
     new Request('https://summary-job.internal', { method: request.method, body }),
   );
   const result = new Response(response.body, response);
+  result.headers.set('Cache-Control', 'no-store');
   for (const [header, value] of Object.entries(corsHeaders)) result.headers.set(header, value);
   return result;
 }
@@ -552,7 +604,14 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
     }
     if (state.status === 'done')
       return json(200, { status: state.status, result: state.result }, headers);
-    return json(202, { status: state.status }, headers);
+    return json(
+      202,
+      {
+        status: state.status,
+        stage: state.status === 'running' ? state.stage : undefined,
+      },
+      headers,
+    );
   }
 
   override async alarm(): Promise<void> {
@@ -587,13 +646,10 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
       return;
     }
     const { start } = state;
+    const running = { ...base, status: 'running', startedAt: now } as const;
     // Persist the claim before I/O. A replayed alarm must not consume quota or fetch captions again.
     await storage.transaction(async (transaction) => {
-      await transaction.put(JOB_RECORD, {
-        ...base,
-        status: 'running',
-        startedAt: now,
-      } satisfies SummaryJobState);
+      await transaction.put(JOB_RECORD, running);
       await transaction.setAlarm(now + JOB_WATCHDOG_MS);
     });
     const deps: WorkerDeps = {
@@ -602,11 +658,14 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
     };
     let terminal: SummaryJobState;
     try {
-      const result = await runSummary(start.input, this.env, deps, async () => {
-        const current = Date.now();
-        const quota = quotaForUser(this.env, current, start.userKey);
-        await consumeGenerationQuota(quota, this.env, deps, current, start.access);
-      });
+      const result = await runSummary(
+        start.input,
+        this.env,
+        deps,
+        start.access,
+        (requestTime) => quotaForUser(this.env, requestTime, start.userKey),
+        async (stage) => storage.put(JOB_RECORD, { ...running, stage }),
+      );
       terminal = { ...base, status: 'done', result };
     } catch (error) {
       const failure =
@@ -664,10 +723,11 @@ async function consumeGenerationQuota(
   deps: WorkerDeps,
   now: number,
   access: QuotaAccess,
+  reservationId?: string,
 ): Promise<void> {
   let decision;
   try {
-    decision = await generationQuotaClient(env, deps).consume(input, access);
+    decision = await generationQuotaClient(env, deps).consume(input, access, reservationId);
   } catch {
     throw new ProductError(
       503,

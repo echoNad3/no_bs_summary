@@ -44,6 +44,7 @@ export interface PipelineOptions {
   transcriptCache: TranscriptStore;
   timeoutMs: number;
   context?: RequestContext;
+  onProgress?: (stage: 'captions' | 'writing') => Promise<void>;
 }
 
 export async function runSummaryPipeline(
@@ -53,6 +54,7 @@ export async function runSummaryPipeline(
   const owned = options.context ? undefined : createRequestContext(options.timeoutMs);
   const context = options.context ?? owned!.context;
   try {
+    await options.onProgress?.('captions');
     const transcriptKey = cacheKey(options.transcriptProvider.name, input.videoId, input.language);
     let cached: TranscriptResult | undefined;
     markStage(context, 'transcript-cache-read');
@@ -136,9 +138,11 @@ async function fetchAndSummarize(
   const summaryStartedAt = performance.now();
   try {
     markStage(context, 'model');
+    await options.onProgress?.('writing');
     const summary = await withinDeadline(
       options.summaryProvider.summarize(transcript.text, context, {
         transcriptLanguage: transcript.language,
+        ...(transcript.segments ? { segments: transcript.segments } : {}),
       }),
       context,
     );
@@ -148,6 +152,7 @@ async function fetchAndSummarize(
       verdict: summary.verdict,
       reason: summary.reason,
       summary: summary.summary,
+      ...(summary.startSeconds ? { startSeconds: summary.startSeconds } : {}),
       videoId: input.videoId,
       language: transcript.language,
       source: 'LIVE',
@@ -184,9 +189,11 @@ async function summarizeCached(
   const startedAt = performance.now();
   try {
     markStage(context, 'model');
+    await options.onProgress?.('writing');
     const summary = await withinDeadline(
       options.summaryProvider.summarize(transcript.text, context, {
         transcriptLanguage: transcript.language,
+        ...(transcript.segments ? { segments: transcript.segments } : {}),
       }),
       context,
     );
@@ -196,6 +203,7 @@ async function summarizeCached(
       verdict: summary.verdict,
       reason: summary.reason,
       summary: summary.summary,
+      ...(summary.startSeconds ? { startSeconds: summary.startSeconds } : {}),
       videoId: input.videoId,
       language: transcript.language,
       source: 'CACHED',

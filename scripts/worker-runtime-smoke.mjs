@@ -40,6 +40,8 @@ const worker = new Miniflare(
       const url = new URL(request.url);
       if (url.hostname === 'transcriptapi.com') {
         transcriptCalls += 1;
+        if (url.searchParams.get('video_url') === 'dQw4w9WgXcQ')
+          return Response.json({}, { status: 404 });
         return Response.json({
           video_id: url.searchParams.get('video_url'),
           language: 'en',
@@ -120,7 +122,7 @@ try {
   }
   await poll(async () => modelCalls === 1);
   const running = await dispatch(jobPath, { headers: jobHeaders });
-  assert.deepEqual(await running.json(), { status: 'running' });
+  assert.deepEqual(await running.json(), { status: 'running', stage: 'writing' });
   releaseModel();
   let completed;
   await poll(async () => {
@@ -133,6 +135,7 @@ try {
   });
   assert.equal(completed.status, 'done');
   assert.equal(completed.result.videoId, 'Gb9H4eozG7M');
+  assert.deepEqual(completed.result.startSeconds, [0, 0, 0]);
   assert.match(completed.result.summary, /reopened on Monday/iu);
   assert.equal((await dispatch(jobPath, post)).status, 200);
   assert.equal(transcriptCalls, 1);
@@ -140,8 +143,43 @@ try {
   const after = await (await dispatch('/api/status')).json();
   assertCounter(after.freeGeneration.user, { used: 1, limit: 5, remaining: 4 });
 
+  const missingHeaders = { ...jobHeaders, 'x-summary-job': crypto.randomUUID() };
+  const missingStart = await dispatch(jobPath, {
+    ...post,
+    headers: { ...post.headers, ...missingHeaders },
+    body: JSON.stringify({ url: 'https://youtu.be/dQw4w9WgXcQ' }),
+  });
+  assert.equal(missingStart.status, 202);
+  const missingRequestId = missingStart.headers.get('x-request-id');
+  await poll(async () => {
+    const response = await dispatch(jobPath, { headers: missingHeaders });
+    const payload = await response.json();
+    if (response.status === 202) return false;
+    assert.equal(response.status, 502);
+    assert.equal(payload.error.message, 'No captions are available for this video.');
+    return true;
+  });
+  const quotas = await worker.getDurableObjectNamespace('GENERATION_QUOTA');
+  const repeatedRefund = await quotas.getByName('generation-quota').fetch(
+    new Request('https://generation-quota.internal/refund-free', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'refund-free', reservationId: missingRequestId }),
+    }),
+  );
+  assert.equal(repeatedRefund.status, 200);
+  const afterRefund = await (await dispatch('/api/status')).json();
+  assertCounter(afterRefund.freeGeneration.user, { used: 1, limit: 5, remaining: 4 });
+  assertCounter(afterRefund.freeGeneration.shared, { used: 2, limit: 50, remaining: 48 });
+  const afterOwner = await (
+    await dispatch('/api/status', {
+      headers: { 'x-app-password': 'test-owner-password' },
+    })
+  ).json();
+  assertCounter(afterOwner.dailyGeneration, { used: 2, limit: 100, remaining: 98 });
+  assert.equal(modelCalls, 1);
+
   console.log(
-    'Worker runtime smoke: health, quotas, app shell, and same-job recovery with one transcript and model call passed.',
+    'Worker runtime smoke: progress, timestamp mapping, reconnect, and one-time allowance refunds passed.',
   );
 } finally {
   releaseModel();

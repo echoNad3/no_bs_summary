@@ -1,4 +1,4 @@
-const CACHE = 'nbs-shell-v22';
+const CACHE = 'nbs-shell-v23';
 const CORE = [
   '/manifest.webmanifest',
   '/icons/icon-192.png',

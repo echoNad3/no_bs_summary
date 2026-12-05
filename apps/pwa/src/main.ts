@@ -30,7 +30,8 @@ import {
   startSummaryJob,
   waitForSummaryJob,
   type PendingSummaryJob,
-} from './summary-job.js';
+  progressText,
+} from '../../shared/summary-job.js';
 import './styles.css';
 
 const PASSWORD_STORAGE_KEY = 'nbs-app-password';
@@ -90,7 +91,6 @@ const appUpdateProgressValue = requiredElement<HTMLElement>('app-update-progress
 
 let activeRequest: AbortController | undefined;
 let pendingSummaryJob: PendingSummaryJob | undefined;
-let summaryWaitHint: ReturnType<typeof setTimeout> | undefined;
 let activeRequestKind: 'generate' | 'regenerate' | undefined;
 let renderedSummary: RenderedSummary | undefined;
 let lastFailure: Error | undefined;
@@ -251,13 +251,14 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
   if (!regenerate) clearResult();
   setBusy(true, regenerate);
   setStatus(regenerate ? 'Regenerating…' : 'Working…');
-  summaryWaitHint = setTimeout(() => {
-    if (activeRequest === controller) setStatus('Still working. You can come back for the result.');
-  }, 15_000);
   savePassword(password);
 
   try {
-    const response = await waitForSummaryJob(job, password, controller.signal);
+    const response = await waitForSummaryJob(job, password, controller.signal, {
+      onProgress: (stage) => {
+        if (activeRequest === controller && navigator.onLine) setStatus(progressText[stage]);
+      },
+    });
     if (activeRequest !== controller) return;
     if (expectedVideoId && response.videoId !== expectedVideoId) {
       throw new ApiClientError('The returned summary was for a different video. Try again.');
@@ -285,7 +286,6 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
     }
   } finally {
     if (activeRequest === controller) {
-      clearSummaryWaitHint();
       activeRequest = undefined;
       activeRequestKind = undefined;
       setBusy(false, regenerate);
@@ -310,18 +310,12 @@ function clearPendingSummary(): void {
 function cancelActiveRequest(keepJob = false): void {
   if (!keepJob) clearPendingSummary();
   if (!activeRequest) return;
-  clearSummaryWaitHint();
   activeRequest.abort();
   activeRequest = undefined;
   const wasRegenerating = activeRequestKind === 'regenerate';
   activeRequestKind = undefined;
   setBusy(false, wasRegenerating);
   reloadWebAppWhenSafe();
-}
-
-function clearSummaryWaitHint(): void {
-  if (summaryWaitHint) clearTimeout(summaryWaitHint);
-  summaryWaitHint = undefined;
 }
 
 function cancelFromButton(): void {
@@ -365,7 +359,12 @@ function renderResult(
   verdict.textContent = response.verdict;
   verdict.dataset.verdict = response.verdict;
   requiredElement<HTMLParagraphElement>('reason').textContent = response.reason;
-  renderDetailedSummary(requiredElement<HTMLElement>('summary'), response.summary);
+  renderDetailedSummary(
+    requiredElement<HTMLElement>('summary'),
+    response.summary,
+    response.videoId,
+    response.startSeconds,
+  );
   const legacy = response.outputVersion !== CURRENT_SUMMARY_OUTPUT_VERSION;
   summaryVersionNote.hidden = !legacy;
   summaryVersionNote.textContent = legacy

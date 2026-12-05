@@ -1,11 +1,20 @@
-import { ApiClientError, requestSummaryJob } from '../../shared/api-client.js';
-import type { SummarizeInput, SummaryResult } from '../../shared/api-client.js';
-import { videoIdFrom } from '../../shared/youtube-input.js';
+import { ApiClientError, requestSummaryJob } from './api-client.js';
+import type { SummarizeInput, SummaryProgress, SummaryResult } from './api-client.js';
+import { videoIdFrom } from './youtube-input.js';
 
 const STORAGE_KEY = 'nbs-pending-summary-job';
 const MAX_RESUME_AGE_MS = 23 * 60 * 60 * 1000;
 const WAIT_LIMIT_MS = 135_000;
-const POLL_INTERVAL_MS = 1_500;
+const INITIAL_POLL_MS = 1_500;
+const MAX_POLL_MS = 8_000;
+
+export const progressText: Record<SummaryProgress, string> = {
+  queued: 'Waiting to start…',
+  captions: 'Fetching captions…',
+  writing: 'Writing summary…',
+  running: 'Working on your summary…',
+  reconnecting: 'Reconnecting to your summary…',
+};
 
 export interface PendingSummaryJob {
   id: string;
@@ -15,9 +24,9 @@ export interface PendingSummaryJob {
   accepted: boolean;
 }
 
-export function loadSummaryJob(): PendingSummaryJob | undefined {
+export function loadSummaryJob(key = STORAGE_KEY): PendingSummaryJob | undefined {
   try {
-    const job = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null') as PendingSummaryJob | null;
+    const job = JSON.parse(localStorage.getItem(key) ?? 'null') as PendingSummaryJob | null;
     if (
       job &&
       typeof job.id === 'string' &&
@@ -31,29 +40,34 @@ export function loadSummaryJob(): PendingSummaryJob | undefined {
       (job.input.title === undefined || typeof job.input.title === 'string')
     )
       return job;
+    if (job) localStorage.removeItem(key);
   } catch {
     // A damaged entry or blocked local storage does not prevent a new request.
   }
   return undefined;
 }
 
-export function forgetSummaryJob(id: string): void {
+export function forgetSummaryJob(id: string, key = STORAGE_KEY): void {
   try {
-    if (loadSummaryJob()?.id === id) localStorage.removeItem(STORAGE_KEY);
+    if (loadSummaryJob(key)?.id === id) localStorage.removeItem(key);
   } catch {
     // Storage can be blocked; the visible session can still finish.
   }
 }
 
-function rememberSummaryJob(job: PendingSummaryJob): void {
+function rememberSummaryJob(job: PendingSummaryJob, key: string): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(job));
+    localStorage.setItem(key, JSON.stringify(job));
   } catch {
     // The current session can still poll using its in-memory job ID.
   }
 }
 
-export function startSummaryJob(input: SummarizeInput, regenerate: boolean): PendingSummaryJob {
+export function startSummaryJob(
+  input: SummarizeInput,
+  regenerate: boolean,
+  key = STORAGE_KEY,
+): PendingSummaryJob {
   const job = {
     id: crypto.randomUUID(),
     input,
@@ -61,7 +75,7 @@ export function startSummaryJob(input: SummarizeInput, regenerate: boolean): Pen
     createdAt: Date.now(),
     accepted: false,
   };
-  rememberSummaryJob(job);
+  rememberSummaryJob(job, key);
   return job;
 }
 
@@ -77,25 +91,42 @@ export async function waitForSummaryJob(
   job: PendingSummaryJob,
   password: string,
   signal: AbortSignal,
+  options: { apiBase?: string; key?: string; onProgress?: (stage: SummaryProgress) => void } = {},
 ): Promise<SummaryResult> {
+  const { apiBase, key = STORAGE_KEY, onProgress } = options;
+  let lastStage: SummaryProgress | undefined;
+  const report = (stage: SummaryProgress) => {
+    if (lastStage === stage) return;
+    lastStage = stage;
+    onProgress?.(stage);
+  };
   const deadline = Date.now() + WAIT_LIMIT_MS;
+  let interval = INITIAL_POLL_MS;
   while (!signal.aborted && Date.now() < deadline) {
+    if (!canPoll()) {
+      await pause(signal, deadline - Date.now());
+      continue;
+    }
     try {
       const result = await requestSummaryJob(job.id, job.accepted ? undefined : job.input, {
         signal,
         password: job.accepted ? undefined : password,
         regenerate: job.regenerate,
         timeoutMs: 7_000,
+        apiBase,
+        onProgress: report,
       });
       if (result) return result;
       if (!job.accepted) {
         job.accepted = true;
-        if (loadSummaryJob()?.id === job.id) rememberSummaryJob(job);
+        if (loadSummaryJob(key)?.id === job.id) rememberSummaryJob(job, key);
       }
     } catch (error) {
       if (!canResumeSummaryJob(error)) throw error;
+      report('reconnecting');
     }
-    await pause(signal);
+    await pause(signal, Math.min(interval, deadline - Date.now()));
+    interval = Math.min(interval * 2, MAX_POLL_MS);
   }
   if (signal.aborted) throw new ApiClientError('Request cancelled.', 'REQUEST_CANCELLED');
   throw new ApiClientError(
@@ -104,15 +135,26 @@ export async function waitForSummaryJob(
   );
 }
 
-function pause(signal: AbortSignal): Promise<void> {
+function canPoll(): boolean {
+  return globalThis.navigator?.onLine !== false && !globalThis.document?.hidden;
+}
+
+function pause(signal: AbortSignal, delay: number): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const finish = () => {
       clearTimeout(timer);
       signal.removeEventListener('abort', finish);
+      globalThis.removeEventListener?.('online', wake);
+      globalThis.document?.removeEventListener('visibilitychange', wake);
       resolve();
     };
-    const timer = setTimeout(finish, POLL_INTERVAL_MS);
+    const wake = () => {
+      if (canPoll()) finish();
+    };
+    const timer = setTimeout(finish, delay);
     signal.addEventListener('abort', finish, { once: true });
+    globalThis.addEventListener?.('online', wake);
+    globalThis.document?.addEventListener('visibilitychange', wake);
   });
 }

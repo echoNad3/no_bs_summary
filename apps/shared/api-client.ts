@@ -14,6 +14,7 @@ export interface SummaryResult {
   verdict: Verdict;
   reason: string;
   summary: string;
+  startSeconds?: number[];
   videoId: string;
   language: string;
   source: 'LIVE' | 'CACHED';
@@ -178,14 +179,16 @@ export async function summarizeVideo(
   return payload;
 }
 
+export type SummaryProgress = 'queued' | 'captions' | 'writing' | 'running' | 'reconnecting';
+
 export async function requestSummaryJob(
   id: string,
   input: SummarizeInput | undefined,
-  options: SummarizeOptions,
+  options: SummarizeOptions & { apiBase?: string; onProgress?: (stage: SummaryProgress) => void },
 ): Promise<SummaryResult | undefined> {
   const payload = asObject(
     await requestVideoResult(
-      '',
+      options.apiBase ?? '',
       '/api/summary-job',
       {
         method: input ? 'POST' : 'GET',
@@ -201,7 +204,11 @@ export async function requestSummaryJob(
       options,
     ),
   );
-  if (payload?.status === 'queued' || payload?.status === 'running') return undefined;
+  if (payload?.status === 'queued' || payload?.status === 'running') {
+    const stage = payload.stage;
+    options.onProgress?.(stage === 'captions' || stage === 'writing' ? stage : payload.status);
+    return undefined;
+  }
   if (payload?.status === 'done' && isSummaryResult(payload.result)) return payload.result;
   throw new ApiClientError('The summary job returned an invalid response.', 'INVALID_RESPONSE');
 }

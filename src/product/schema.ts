@@ -15,6 +15,7 @@ export const summarizeResponseSchema = summarySchema.extend({
   videoId: z.string(),
   language: languageSchema,
   source: z.enum(['LIVE', 'CACHED']),
+  startSeconds: z.array(z.number().int().nonnegative()).min(3).max(5).optional(),
   timing: z.object({
     transcriptMs: z.number().int().nonnegative().optional(),
     summaryMs: z.number().int().nonnegative(),

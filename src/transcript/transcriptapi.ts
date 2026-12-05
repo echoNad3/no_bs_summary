@@ -106,6 +106,7 @@ export class TranscriptApiProvider implements TranscriptProvider {
       throw providerFailure(
         `TranscriptAPI request failed with HTTP status ${response.status}.`,
         firstFailure,
+        response.status,
       );
     }
 
@@ -137,8 +138,13 @@ export class TranscriptApiProvider implements TranscriptProvider {
   }
 }
 
-function providerFailure(message: string, firstFailure: string | undefined): TranscriptError {
+function providerFailure(
+  message: string,
+  firstFailure: string | undefined,
+  status?: number,
+): TranscriptError {
   return new TranscriptError(
     message + (firstFailure ? ` First attempt failed with ${firstFailure}.` : ''),
+    status,
   );
 }

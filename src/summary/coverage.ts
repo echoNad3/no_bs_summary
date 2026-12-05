@@ -152,7 +152,8 @@ export function assembleCoverage(
   raw: unknown,
   blocks: string[],
   fragments?: ReadonlyMap<number, SourceFragment>,
-): SummaryCandidate {
+  includeOffsets = false,
+): SummaryCandidate & { pointOffsets?: number[] } {
   const parsed = coverageResponseSchema.safeParse(raw);
   if (!parsed.success)
     fail(
@@ -233,8 +234,7 @@ export function assembleCoverage(
     const span = resolve(qualification.evidence, `Topic ${qualification.topic_id} qualification`);
     if (exclusions.some((excluded) => span.start < excluded.end && span.end > excluded.start))
       fail(`Topic ${qualification.topic_id} qualification cites excluded commercial text.`);
-    if (!normalizeQuote(topic!.text).includes(normalizeQuote(qualification.text)))
-      topic!.text += ` ${qualification.text}`;
+    topic!.text = appendQualification(topic!.text, qualification.text);
   }
   if (coverageGroups.size !== value.coverage_groups.length)
     fail('Every independent coverage group must have a unique ID.');
@@ -259,9 +259,12 @@ export function assembleCoverage(
     `${match[1]!.replaceAll(',', '')}:${/^(?:feet|foot|ft)$/iu.test(match[2]!) ? 'ft' : 'm'}`;
   const sourceFalls = new Set([...source.matchAll(falls)].map(fallKey));
   const attributionIssues: number[] = [];
+  const topicOffsets = new Map<number, number>();
   for (const topic of value.topics) {
     for (const ref of topic.evidence) {
       const span = resolve(ref, `Topic ${topic.id} evidence`);
+      if (includeOffsets)
+        topicOffsets.set(topic.id, Math.min(topicOffsets.get(topic.id) ?? Infinity, span.start));
       if (exclusions.some((excluded) => span.start < excluded.end && span.end > excluded.start))
         fail(
           `Topic ${topic.id} cites excluded commercial text. Remove the promotion INCLUDING its news-like lead-in, while retaining independent main content.`,
@@ -343,7 +346,21 @@ export function assembleCoverage(
       label: group.label,
       body: group.topic_ids.map((id) => topics.get(id)!.text).join(' '),
     })),
+    ...(includeOffsets
+      ? {
+          pointOffsets: groups.map((group) =>
+            Math.min(...group.topic_ids.map((id) => topicOffsets.get(id)!)),
+          ),
+        }
+      : {}),
   };
+}
+
+export function appendQualification(text: string, qualification: string): string {
+  const normalized = normalizeQuote(qualification);
+  return normalized && normalizeQuote(text).includes(normalized)
+    ? text
+    : `${text} ${qualification}`;
 }
 
 // Only the old quote contract needs a whole-transcript word index. Current

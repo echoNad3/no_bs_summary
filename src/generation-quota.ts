@@ -46,7 +46,12 @@ export interface GenerationQuotaRequest {
 
 export interface GenerationQuotaClient {
   read(input: GenerationQuotaRequest): Promise<GenerationQuotaStatus>;
-  consume(input: GenerationQuotaRequest, access: QuotaAccess): Promise<GenerationQuotaDecision>;
+  consume(
+    input: GenerationQuotaRequest,
+    access: QuotaAccess,
+    reservationId?: string,
+  ): Promise<GenerationQuotaDecision>;
+  refundFree?(reservationId: string): Promise<void>;
 }
 
 export interface GenerationQuotaNamespaceLike {
@@ -57,7 +62,10 @@ export interface GenerationQuotaNamespaceLike {
 
 interface GenerationQuotaRpcRequest extends GenerationQuotaRequest {
   action: 'read' | 'consume-owner' | 'consume-free';
+  reservationId?: string;
 }
+
+type QuotaCommand = GenerationQuotaRpcRequest | { action: 'refund-free'; reservationId: string };
 
 interface UsageRow {
   used: number;
@@ -81,27 +89,44 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
     this.ctx.storage.sql.exec(
       'CREATE TABLE IF NOT EXISTS user_usage (month TEXT NOT NULL, user_key TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (month, user_key))',
     );
+    this.ctx.storage.sql.exec(
+      'CREATE TABLE IF NOT EXISTS free_reservations (id TEXT PRIMARY KEY, month TEXT NOT NULL, user_key TEXT NOT NULL, refunded INTEGER NOT NULL DEFAULT 0)',
+    );
   }
 
   override async fetch(request: Request): Promise<Response> {
     if (request.method !== 'POST') return quotaJson(405, { error: 'Method not allowed.' });
 
-    let input: GenerationQuotaRpcRequest;
+    let input: unknown;
     try {
-      input = (await request.json()) as GenerationQuotaRpcRequest;
+      input = await request.json();
     } catch {
       return quotaJson(400, { error: 'Invalid JSON.' });
     }
-    if (!isGenerationQuotaRpcRequest(input)) {
-      return quotaJson(400, { error: 'Invalid quota request.' });
+    if (isRefundCommand(input)) {
+      this.ctx.storage.transactionSync(() => this.refundFree(input.reservationId));
+      return quotaJson(200, {});
     }
+    if (!isGenerationQuotaRpcRequest(input))
+      return quotaJson(400, { error: 'Invalid quota request.' });
+    const command = input;
 
     const result = this.ctx.storage.transactionSync(() => {
+      const input = command;
       this.deleteExpiredPeriods(input.day, input.month);
       const current = this.readStatus(input);
       if (input.action === 'read') return current;
 
       const access: QuotaAccess = input.action === 'consume-owner' ? 'owner' : 'free';
+      if (
+        access === 'free' &&
+        input.reservationId &&
+        this.ctx.storage.sql
+          .exec('SELECT 1 FROM free_reservations WHERE id = ?', input.reservationId)
+          .toArray().length
+      ) {
+        return { allowed: true, status: current } satisfies GenerationQuotaDecision;
+      }
       const blockedBy = blockedReason(current, access);
       if (blockedBy) {
         return {
@@ -116,6 +141,13 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
         input.day,
       );
       if (access === 'free') {
+        if (input.reservationId)
+          this.ctx.storage.sql.exec(
+            'INSERT INTO free_reservations (id, month, user_key) VALUES (?, ?, ?)',
+            input.reservationId,
+            input.month,
+            input.userKey,
+          );
         this.ctx.storage.sql.exec(
           'INSERT INTO global_usage (month, used) VALUES (?, 1) ON CONFLICT(month) DO UPDATE SET used = used + 1',
           input.month,
@@ -135,11 +167,28 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
     return quotaJson(200, result);
   }
 
+  private refundFree(id: string): void {
+    const reservation = this.ctx.storage.sql
+      .exec<{ month: string; user_key: string }>(
+        'UPDATE free_reservations SET refunded = 1 WHERE id = ? AND refunded = 0 RETURNING month, user_key',
+        id,
+      )
+      .toArray()[0];
+    if (!reservation) return;
+    // Keep the daily and shared monthly provider budgets charged for work already attempted.
+    this.ctx.storage.sql.exec(
+      'UPDATE user_usage SET used = used - 1 WHERE month = ? AND user_key = ? AND used > 0',
+      reservation.month,
+      reservation.user_key,
+    );
+  }
+
   private deleteExpiredPeriods(currentDay: string, currentMonth: string): void {
     // A delayed old request must never erase newer counters.
     this.ctx.storage.sql.exec('DELETE FROM daily_usage WHERE day < ?', currentDay);
     this.ctx.storage.sql.exec('DELETE FROM user_usage WHERE month < ?', currentMonth);
     this.ctx.storage.sql.exec('DELETE FROM global_usage WHERE month < ?', currentMonth);
+    this.ctx.storage.sql.exec('DELETE FROM free_reservations WHERE month < ?', currentMonth);
   }
 
   private readStatus(input: GenerationQuotaRequest): GenerationQuotaStatus {
@@ -179,10 +228,12 @@ export class DurableGenerationQuotaClient implements GenerationQuotaClient {
   async consume(
     input: GenerationQuotaRequest,
     access: QuotaAccess,
+    reservationId?: string,
   ): Promise<GenerationQuotaDecision> {
     const result = await this.call({
       ...input,
       action: access === 'owner' ? 'consume-owner' : 'consume-free',
+      ...(reservationId ? { reservationId } : {}),
     });
     if (!isGenerationQuotaDecision(result)) {
       throw new Error('The quota service returned an invalid decision.');
@@ -190,7 +241,16 @@ export class DurableGenerationQuotaClient implements GenerationQuotaClient {
     return result;
   }
 
-  private async call(input: GenerationQuotaRpcRequest): Promise<unknown> {
+  async refundFree(reservationId: string): Promise<void> {
+    const command = { action: 'refund-free', reservationId } as const;
+    try {
+      await this.call(command);
+    } catch {
+      await this.call(command);
+    }
+  }
+
+  private async call(input: QuotaCommand): Promise<unknown> {
     const stub = this.namespace.getByName(QUOTA_OBJECT_NAME);
     const response = await stub.fetch(
       new Request(`${QUOTA_API_ORIGIN}/${input.action}`, {
@@ -327,6 +387,7 @@ function isGenerationQuotaRpcRequest(value: unknown): value is GenerationQuotaRp
     (input.action === 'read' ||
       input.action === 'consume-owner' ||
       input.action === 'consume-free') &&
+    (input.reservationId === undefined || isReservationId(input.reservationId)) &&
     isUtcDay(input.day) &&
     isUtcMonth(input.month) &&
     typeof input.userKey === 'string' &&
@@ -337,6 +398,18 @@ function isGenerationQuotaRpcRequest(value: unknown): value is GenerationQuotaRp
     isTimestamp(input.dailyResetsAt) &&
     isTimestamp(input.monthlyResetsAt)
   );
+}
+
+function isRefundCommand(
+  value: unknown,
+): value is Extract<QuotaCommand, { action: 'refund-free' }> {
+  if (!value || typeof value !== 'object') return false;
+  const command = value as Record<string, unknown>;
+  return command.action === 'refund-free' && isReservationId(command.reservationId);
+}
+
+function isReservationId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9-]{36}$/u.test(value);
 }
 
 function isPositiveLimit(value: unknown): value is number {

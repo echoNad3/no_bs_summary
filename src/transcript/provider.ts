@@ -71,7 +71,10 @@ function baseLanguage(language: string): string {
  * captions" or "the API key is wrong". Retrying cannot fix these.
  */
 export class TranscriptError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly status?: number,
+  ) {
     super(message);
     this.name = 'TranscriptError';
   }

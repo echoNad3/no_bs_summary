@@ -12,7 +12,7 @@ const resultsDir = path.resolve(projectDir, 'results');
 const screenshotDir = process.env.NBS_UI_SCREENSHOT_DIR;
 const youtubeUrl = 'https://www.youtube.com/watch?v=EwMSGdE2bOQ';
 const secondYoutubeUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
-const productionApiUrl = 'https://no-bs-summary.echonad3.workers.dev/api/summarize';
+const productionApiUrl = 'https://no-bs-summary.echonad3.workers.dev/api/summary-job';
 const productionStatusUrl = 'https://no-bs-summary.echonad3.workers.dev/api/status';
 const productionMetadataUrl = 'https://no-bs-summary.echonad3.workers.dev/api/video-metadata';
 const rawCaptionText = '  Original  captions \n[Music]\n[Music]\nLast line. ';
@@ -20,6 +20,8 @@ let baseUrl = '';
 let localJobUrl = '';
 let localStatusUrl = '';
 let extensionRegenerationCalls = 0;
+const resumedJobRequests = [];
+let resumeResultReady = false;
 const summaryFixture = {
   outputVersion: 3,
   verdict: 'SKIM',
@@ -28,6 +30,7 @@ const summaryFixture = {
   summary:
     '- **Main claim:** The speaker argues that underdeveloped jaws can restrict breathing during sleep and contribute to fatigue and poor concentration.\n\n- **Options discussed:** He compares surgery with appliances intended to widen the upper jaw, while acknowledging that evidence for changing adult bone without surgery is disputed.\n\n- **Practical takeaway:** Persistent breathing problems need a qualified professional, not one creator’s experience treated as a universal diagnosis.',
   videoId: 'EwMSGdE2bOQ',
+  startSeconds: [0, 75, 120],
   language: 'en',
   source: 'CACHED',
   timing: { transcriptMs: 8, summaryMs: 14, totalMs: 22 },
@@ -301,18 +304,17 @@ try {
   // already-proven local payload. This avoids both paid calls and release-only
   // localhost permissions.
   await context.route(productionApiUrl, async (route) => {
-    const input = route.request().postDataJSON();
-    if (input?.url === 'https://example.com') {
+    const request = route.request();
+    const input = request.postDataJSON();
+    const id = request.headers()['x-summary-job'];
+    if (input?.url === secondYoutubeUrl || (id && resumedJobRequests[0]?.id === id)) {
+      resumedJobRequests.push({ id, method: request.method() });
       await route.fulfill({
-        status: 400,
-        contentType: 'application/json',
+        status: resumeResultReady ? 200 : 202,
         headers: { 'access-control-allow-origin': '*' },
-        body: JSON.stringify({
-          error: {
-            code: 'INVALID_VIDEO_URL',
-            message: 'Not a YouTube link: "https://example.com"',
-          },
-        }),
+        json: resumeResultReady
+          ? { status: 'done', result: { ...pwaPayload, videoId: 'dQw4w9WgXcQ' } }
+          : { status: 'running', stage: 'captions' },
       });
       return;
     }
@@ -338,7 +340,10 @@ try {
       status: 200,
       contentType: 'application/json',
       headers: { 'access-control-allow-origin': '*' },
-      body: JSON.stringify(input?.regenerate === true ? regeneratedFixture : pwaPayload),
+      json: {
+        status: 'done',
+        result: input?.regenerate === true ? regeneratedFixture : pwaPayload,
+      },
     });
   });
   await context.route(productionStatusUrl, async (route) => {
@@ -446,7 +451,7 @@ try {
   await installLoadingRecorder(sidePanelPage);
   const extensionResponsePromise = waitForSummaryResponse(sidePanelPage, productionApiUrl);
   await submit.click();
-  const extensionPayload = await (await extensionResponsePromise).json();
+  const { result: extensionPayload } = await (await extensionResponsePromise).json();
 
   const result = sidePanelPage.locator('#result');
   await result.waitFor({ state: 'visible', timeout: 20_000 });
@@ -454,6 +459,10 @@ try {
   const extensionOutput = await readRenderedOutput(sidePanelPage);
   assertSummaryOutput(extensionOutput);
   await assertPlainSummary(sidePanelPage);
+  assert.equal(
+    await sidePanelPage.locator('#summary .summary-timestamp').nth(1).getAttribute('href'),
+    'https://www.youtube.com/watch?v=EwMSGdE2bOQ&t=75s',
+  );
   await assertResultPolish(sidePanelPage);
   assert.equal(await submit.isEnabled(), true);
   assert.equal(await status.innerText(), 'Summary ready.');
@@ -547,6 +556,25 @@ try {
   report.checks.activeYouTubeTabRefresh = true;
   report.checks.savedSummaryRestoredOnTabReturn = true;
 
+  const resumePage = await context.newPage();
+  await resumePage.goto(secondYoutubeUrl);
+  await resumePage.bringToFront();
+  await waitForValue(urlInput, secondYoutubeUrl);
+  await submit.click();
+  await waitForText(status, 'Fetching captions…');
+  await youtubePage.bringToFront();
+  await waitForValue(urlInput, sameVideoUrl);
+  await resumePage.bringToFront();
+  await waitForValue(urlInput, secondYoutubeUrl);
+  await sidePanelPage.reload();
+  resumeResultReady = true;
+  await waitForText(status, 'Summary ready.');
+  assert.equal(new Set(resumedJobRequests.map(({ id }) => id)).size, 1);
+  assert.ok(resumedJobRequests[0].id);
+  assert.equal(resumedJobRequests.filter(({ method }) => method === 'POST').length, 1);
+  await resumePage.close();
+  report.checks.sameExtensionJobSurvivesTabSwitchAndReload = true;
+
   await youtubePage.goto('https://www.youtube.com/');
   await youtubePage.bringToFront();
   await waitForText(detectedTitle, 'No YouTube video detected');
@@ -556,7 +584,7 @@ try {
   report.checks.manualLinkTitleLookup = true;
   await urlInput.fill('https://example.com');
   await submit.click();
-  await waitForText(status, 'Not a YouTube link: "https://example.com"');
+  await waitForText(status, 'Paste a valid YouTube video link.');
   assert.equal(await sidePanelPage.locator('#error-actions').isVisible(), true);
   await sidePanelPage.evaluate(() => {
     globalThis.__nbsCopiedDiagnostics = '';
@@ -576,11 +604,7 @@ try {
   );
   assert.match(copiedDiagnostics, /Code: INVALID_VIDEO_URL/u);
   assert.doesNotMatch(copiedDiagnostics, /example\.com/u);
-  const retryResponse = sidePanelPage.waitForResponse(
-    (response) => response.url() === productionApiUrl && response.status() === 400,
-  );
   await sidePanelPage.locator('#retry-request').click();
-  await retryResponse;
   assert.equal(await result.isHidden(), true);
   assert.equal(await submit.isEnabled(), true);
   assert.equal(await submit.innerText(), 'Cut the BS');
@@ -632,7 +656,7 @@ try {
   assert.deepEqual(unexpectedRequestFailures, []);
 
   const unexpectedResponses = responses.filter(
-    ({ url, status }) => !(url.endsWith('/api/summarize') && (status === 400 || status === 502)),
+    ({ url, status }) => !(url === productionApiUrl && status === 502),
   );
   assert.deepEqual(unexpectedResponses, []);
   const unexpectedConsoleErrors = consoleErrors.filter(

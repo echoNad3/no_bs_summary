@@ -86,6 +86,7 @@ describe('SummaryService', () => {
     expect(JSON.stringify(result)).not.toContain('API_KEY');
     expect(summary.summarize).toHaveBeenCalledWith('Useful caption text.', expect.any(Object), {
       transcriptLanguage: 'en',
+      segments: [{ text: 'Useful caption text.', startMs: 0, durationMs: 1000 }],
     });
   });
 

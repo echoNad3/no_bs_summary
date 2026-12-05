@@ -32,6 +32,7 @@ export interface SummaryServiceOptions {
 export interface SummaryRequestOptions {
   /** Runs after a persistent cache miss, before any paid work. */
   beforeGenerate?: () => Promise<void>;
+  onProgress?: (stage: 'captions' | 'writing') => Promise<void>;
   waitUntil?: (operation: Promise<unknown>) => void;
   onDiagnostic?: (details: {
     summaryCacheHit: boolean;
@@ -70,6 +71,7 @@ export class ProductError extends Error {
       summaryRetries?: number;
       providerStatus?: number;
       retryReason?: string;
+      captionsUnavailable?: boolean;
     },
   ) {
     super(message);
@@ -245,6 +247,7 @@ export class SummaryService {
           transcriptCache: this.options.cache,
           timeoutMs: this.options.timeoutMs,
           context,
+          onProgress: requestOptions.onProgress,
         },
       );
     } catch (error) {
@@ -343,7 +346,7 @@ function productErrorFromPipeline(error: PipelineError, context: RequestContext)
     );
   }
   if (error.stage === 'transcript') {
-    const noCaptions = /no captions|captions available/iu.test(error.message);
+    const noCaptions = /no (?:usable )?captions?\b/iu.test(error.message);
     return new ProductError(
       502,
       'TRANSCRIPT_FAILED',
@@ -351,7 +354,7 @@ function productErrorFromPipeline(error: PipelineError, context: RequestContext)
         ? 'No captions are available for this video.'
         : "Could not get this video's captions. Try again.",
       undefined,
-      diagnostics,
+      { ...diagnostics, ...(noCaptions ? { captionsUnavailable: true } : {}) },
     );
   }
   if (error.stage === 'summary') {

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { loadSummaryJob, startSummaryJob, waitForSummaryJob } from '../apps/pwa/src/summary-job.ts';
+import { loadSummaryJob, startSummaryJob, waitForSummaryJob } from '../apps/shared/summary-job.ts';
 
 const input = { url: 'https://youtu.be/Gb9H4eozG7M', language: 'en' };
 const result = {
@@ -68,7 +68,7 @@ it('keeps polling the same job after a gateway returns an HTML error', async () 
   const recovered = expect(
     waitForSummaryJob(job, '', new AbortController().signal),
   ).resolves.toEqual(result);
-  await vi.advanceTimersByTimeAsync(3_000);
+  await vi.advanceTimersByTimeAsync(4_500);
   await recovered;
   expect(
     fetch.mock.calls.map(([, request]) => [request.method, request.headers['x-summary-job']]),
@@ -101,4 +101,33 @@ it('surfaces a final model error and its diagnostic ID without polling again', a
     requestId: 'diagnostic-id',
   });
   expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('pauses polling in the background and checks immediately on return', async () => {
+  vi.useFakeTimers();
+  const document = Object.assign(new EventTarget(), { hidden: false });
+  vi.stubGlobal('document', document);
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ status: 'running', stage: 'captions' }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json({ status: 'done', result }));
+  vi.stubGlobal('fetch', fetch);
+  const onProgress = vi.fn();
+  const completed = waitForSummaryJob(
+    startSummaryJob(input, false),
+    '',
+    new AbortController().signal,
+    {
+      onProgress,
+    },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onProgress).toHaveBeenCalledWith('captions');
+  document.hidden = true;
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(fetch).toHaveBeenCalledOnce();
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await expect(completed).resolves.toEqual(result);
+  expect(fetch).toHaveBeenCalledTimes(2);
 });

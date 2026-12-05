@@ -112,7 +112,26 @@ const report =
     : { at: new Date().toISOString(), identity, runs: [] };
 if (JSON.stringify(report.identity) !== JSON.stringify(identity))
   throw new Error('Resume identity mismatch; use a new report for different code/source/version.');
-const persist = () => writeFileSync(reportPath, JSON.stringify(report, null, 2));
+const persist = () => {
+  report.metrics = {};
+  for (const version of ['baseline', 'candidate']) {
+    const runs = report.runs.filter((run) => run.version === version);
+    if (!runs.length) continue;
+    const times = runs.map((run) => run.ms).sort((a, b) => a - b);
+    report.metrics[version] = {
+      runs: runs.length,
+      completed: runs.filter((run) => run.status === 'ok').length,
+      firstAttemptSuccesses: runs.filter((run) => run.status === 'ok' && run.attempts.length === 1)
+        .length,
+      repairRequests: runs.filter(
+        (run) => run.retryReason === 'repair' || run.attempts.some((attempt) => attempt.repair),
+      ).length,
+      p50Ms: times[Math.ceil(times.length * 0.5) - 1],
+      p95Ms: times[Math.ceil(times.length * 0.95) - 1],
+    };
+  }
+  writeFileSync(reportPath, JSON.stringify(report, null, 2));
+};
 persist();
 
 for (const source of sources) {
@@ -193,6 +212,7 @@ for (const source of sources) {
       Object.assign(run, {
         ms: Math.round(performance.now() - start),
         retries: context.summaryRetries,
+        retryReason: context.retryReason,
         attempts,
       });
       report.runs.push(run);

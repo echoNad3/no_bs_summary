@@ -1,9 +1,7 @@
 import {
   ApiClientError,
   CURRENT_SUMMARY_OUTPUT_VERSION,
-  DEFAULT_SUMMARY_REQUEST_TIMEOUT_MS,
   checkBackend,
-  summarizeVideo,
 } from '../../shared/api-client.js';
 import type { StoredSummaryResult, SummarizeInput } from '../../shared/api-client.js';
 import {
@@ -13,6 +11,15 @@ import {
   type SavedSummary,
 } from '../../shared/client-state.js';
 import { renderDetailedSummary } from '../../shared/render-summary.js';
+import {
+  canResumeSummaryJob,
+  forgetSummaryJob,
+  loadSummaryJob,
+  progressText,
+  startSummaryJob,
+  waitForSummaryJob,
+  type PendingSummaryJob,
+} from '../../shared/summary-job.js';
 import { bindCopyTranscript } from '../../shared/copy-transcript.js';
 import { firstYouTubeUrl, videoIdFrom, youtubeThumbnailUrl } from '../../shared/youtube-input.js';
 import { LatestVideoTitleLookup } from '../../shared/video-title.js';
@@ -72,9 +79,7 @@ let manualOverride = false;
 let lastFailure: Error | undefined;
 let lastAttemptWasRegeneration = false;
 let savedSummary: SavedSummary | undefined;
-let requestWatchdog: ReturnType<typeof setTimeout> | undefined;
-let waitHint: ReturnType<typeof setTimeout> | undefined;
-let requestStartedAt = 0;
+const jobKey = (videoId: string): string => `nbs-extension-job:${videoId}`;
 const videoTitleLookup = new LatestVideoTitleLookup(DEFAULT_BACKEND_URL);
 
 form.addEventListener('submit', (event) => {
@@ -187,6 +192,10 @@ async function fillFromActiveTab(): Promise<void> {
     renderedSummary.url = context.url;
     renderedSummary.title = context.title;
   }
+  if (changedVideo) {
+    const job = loadSummaryJob(jobKey(context.videoId));
+    if (job) void runSummaryJob(job, context.videoId);
+  }
 }
 
 async function submitSummary(regenerate = false): Promise<void> {
@@ -199,7 +208,23 @@ async function submitSummary(regenerate = false): Promise<void> {
     title: previous?.title ?? (titleInput.value.trim() || undefined),
     language: 'en',
   };
-  const expectedVideoId = previous?.response.videoId ?? videoIdFrom(input.url);
+  const expectedVideoId = videoIdFrom(input.url);
+  if (!expectedVideoId) {
+    lastAttemptWasRegeneration = false;
+    lastFailure = new ApiClientError('Paste a valid YouTube video link.', 'INVALID_VIDEO_URL');
+    setStatus(lastFailure.message, 'error');
+    errorActions.hidden = false;
+    return;
+  }
+  const key = jobKey(expectedVideoId);
+  const job = loadSummaryJob(key) ?? startSummaryJob(input, regenerate, key);
+  await runSummaryJob(job, expectedVideoId);
+}
+
+async function runSummaryJob(job: PendingSummaryJob, expectedVideoId: string): Promise<void> {
+  if (activeRequest) return;
+  const { input, regenerate } = job;
+  const key = jobKey(expectedVideoId);
   const password = passwordInput.value.trim();
   const controller = new AbortController();
   activeRequest = controller;
@@ -211,24 +236,18 @@ async function submitSummary(regenerate = false): Promise<void> {
   if (!regenerate) clearResult();
   setBusy(true, regenerate);
   setStatus(regenerate ? 'Regenerating…' : 'Working…');
-  requestStartedAt = Date.now();
-  const requestDeadlineAt = requestStartedAt + DEFAULT_SUMMARY_REQUEST_TIMEOUT_MS + 1_000;
-  requestWatchdog = setTimeout(
-    () => expireRequest(controller),
-    Math.max(0, requestDeadlineAt - Date.now()),
-  );
-  waitHint = setTimeout(() => {
-    if (activeRequest === controller) setStatus('Still waiting for the summary service…');
-  }, 15_000);
   void saveSettings({ password, textSize: parseTextSize(textSizeInput.value) });
 
   try {
-    const response = await summarizeVideo(DEFAULT_BACKEND_URL, input, {
-      password,
-      signal: controller.signal,
-      regenerate,
+    const response = await waitForSummaryJob(job, password, controller.signal, {
+      apiBase: DEFAULT_BACKEND_URL,
+      key,
+      onProgress: (stage) => {
+        if (activeRequest === controller) setStatus(progressText[stage]);
+      },
     });
     if (activeRequest !== controller) return;
+    forgetSummaryJob(job.id, key);
     if (expectedVideoId && response.videoId !== expectedVideoId) {
       throw new ApiClientError('The returned summary was for a different video. Try again.');
     }
@@ -244,6 +263,7 @@ async function submitSummary(regenerate = false): Promise<void> {
   } catch (error) {
     if (activeRequest !== controller) return;
     if (error instanceof ApiClientError && error.code === 'REQUEST_CANCELLED') return;
+    if (!canResumeSummaryJob(error)) forgetSummaryJob(job.id, key);
     lastFailure = error instanceof Error ? error : new Error('Unknown client error');
     setStatus(
       error instanceof ApiClientError ? error.message : 'Something went wrong. Try again.',
@@ -256,7 +276,6 @@ async function submitSummary(regenerate = false): Promise<void> {
     }
   } finally {
     if (activeRequest === controller) {
-      clearRequestTimers();
       activeRequest = undefined;
       activeRequestKind = undefined;
       setBusy(false, regenerate);
@@ -274,7 +293,12 @@ function renderResult(
   verdict.textContent = response.verdict;
   verdict.dataset.verdict = response.verdict;
   requiredElement<HTMLParagraphElement>('reason').textContent = response.reason;
-  renderDetailedSummary(requiredElement<HTMLElement>('summary'), response.summary);
+  renderDetailedSummary(
+    requiredElement<HTMLElement>('summary'),
+    response.summary,
+    response.videoId,
+    response.startSeconds,
+  );
   const legacy = response.outputVersion !== CURRENT_SUMMARY_OUTPUT_VERSION;
   summaryVersionNote.hidden = !legacy;
   summaryVersionNote.textContent = legacy
@@ -328,7 +352,6 @@ function showControlsForNewVideo(): void {
 
 function cancelActiveRequest(): void {
   if (!activeRequest) return;
-  clearRequestTimers();
   activeRequest.abort();
   activeRequest = undefined;
   const wasRegenerating = activeRequestKind === 'regenerate';
@@ -336,36 +359,10 @@ function cancelActiveRequest(): void {
   setBusy(false, wasRegenerating);
 }
 
-function clearRequestTimers(): void {
-  if (requestWatchdog) clearTimeout(requestWatchdog);
-  if (waitHint) clearTimeout(waitHint);
-  requestWatchdog = undefined;
-  waitHint = undefined;
-}
-
-function expireRequest(controller: AbortController): void {
-  if (activeRequest !== controller) return;
-  cancelActiveRequest();
-  lastFailure = new ApiClientError('The summary took too long. Try again.', 'REQUEST_TIMEOUT');
-  setStatus(lastFailure.message, 'error');
-  errorActions.hidden = false;
-}
-
-document.addEventListener('visibilitychange', () => {
-  if (
-    document.visibilityState === 'visible' &&
-    activeRequest &&
-    Date.now() - requestStartedAt > DEFAULT_SUMMARY_REQUEST_TIMEOUT_MS + 1_000
-  ) {
-    expireRequest(activeRequest);
-  }
-});
-
 function cancelFromButton(): void {
   if (!activeRequest) return;
-  const wasRegenerating = activeRequestKind === 'regenerate';
   cancelActiveRequest();
-  setStatus(wasRegenerating ? 'Regeneration cancelled. Previous summary kept.' : 'Cancelled.');
+  setStatus('Stopped waiting. Select the summary action to resume.');
 }
 
 function clearResult(): void {

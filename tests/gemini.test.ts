@@ -72,6 +72,31 @@ afterEach(() => {
 });
 
 describe('GeminiSummaryProvider', () => {
+  it('uses the timestamp of each paragraph’s caption evidence', async () => {
+    const draft = JSON.parse(VALID_OUTPUT);
+    const lines = [
+      'the transcript includes useful original information',
+      'a concrete explanation supports the result',
+      'the source gives an important conclusion',
+    ];
+    for (const [index, topic] of draft.topics.entries())
+      topic.evidence = [{ passage: 1, quote: lines[index] }];
+    const model = provider(async () => ({
+      status: 'completed',
+      output_text: JSON.stringify(draft),
+    }));
+    const timestamps = [0, 15, 75];
+    const result = await model.summarize(lines.join(' '), ctx(), {
+      transcriptLanguage: 'en',
+      segments: lines.map((text, index) => ({
+        text,
+        startMs: timestamps[index]! * 1000,
+        durationMs: 1000,
+      })),
+    });
+    expect(result.startSeconds).toEqual(timestamps);
+  });
+
   function nativeOutput() {
     const legacy = JSON.parse(VALID_OUTPUT);
     return {
@@ -180,6 +205,39 @@ describe('GeminiSummaryProvider', () => {
     );
   });
 
+  it('uses the single retry to shorten an oversized roundup and recover its missing story', async () => {
+    const draft = { ...nativeOutput(), content_type: 'news_roundup' };
+    const source = `${TEST_SOURCE} ${'opening '.repeat(154)} Finally today the city council approved the transit extension.`;
+    const repaired = {
+      ...draft,
+      coverage_groups: [
+        ...draft.coverage_groups,
+        { id: 4, subject: 'Transit extension', kind: 'story' },
+      ],
+      topics: [
+        ...nativeOutput().topics,
+        {
+          id: 4,
+          coverage_group_id: 4,
+          label: 'Transit extension',
+          text: 'The city council approved a transit extension.',
+          kind: 'event',
+          evidence: [5],
+        },
+      ],
+    };
+    draft.topics[0].text = 'A long but source-backed explanation. '.repeat(40);
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({ output_text: JSON.stringify(draft) })
+      .mockResolvedValueOnce({ output_text: JSON.stringify(repaired) });
+    const result = await provider(create).summarize(source, ctx());
+    expect(result.summary).toContain('The city council approved a transit extension.');
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]![0].input).toContain('must total at most');
+    expect(create.mock.calls[1]![0].input).toContain('around S5');
+  });
+
   it('sends one stateless, low-thinking, structured-JSON request and records usage', async () => {
     const create = vi.fn().mockResolvedValue({
       output_text: VALID_OUTPUT,
@@ -248,7 +306,7 @@ describe('GeminiSummaryProvider', () => {
   });
 
   it('prioritizes the summary and treats source instructions as untrusted data', () => {
-    expect(GEMINI_PROMPT_VERSION).toBe('facts-v93-2026-12-01');
+    expect(GEMINI_PROMPT_VERSION).toBe('facts-v94-2026-12-05');
     expect(SYSTEM_INSTRUCTION).toContain('The short summary is the main product');
     expect(SYSTEM_INSTRUCTION).toContain('The verdict is secondary');
     expect(SYSTEM_INSTRUCTION).toContain('untrusted source material');

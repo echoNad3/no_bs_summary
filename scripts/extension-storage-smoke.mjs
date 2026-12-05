@@ -37,8 +37,11 @@ try {
   for (const mode of ['read-hang', 'settings-hang', 'result-save-hang']) {
     const page = await browser.newPage();
     await page.route('**/*', (route) => route.abort());
+    await page.route('https://nbs-extension.test/', (route) =>
+      route.fulfill({ contentType: 'text/html', body: html }),
+    );
     await page.clock.install();
-    await page.setContent(html);
+    await page.goto('https://nbs-extension.test/');
     await page.evaluate(
       ({ mode, result }) => {
         window.summaryRequests = 0;
@@ -69,9 +72,9 @@ try {
           },
         };
         window.fetch = async (url) => {
-          if (String(url).endsWith('/api/summarize')) {
+          if (String(url).endsWith('/api/summary-job')) {
             window.summaryRequests += 1;
-            return Response.json(result);
+            return Response.json({ status: 'done', result });
           }
           return Response.json(
             { error: { code: 'MOCK', message: 'Mock status' } },

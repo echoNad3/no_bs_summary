@@ -6,6 +6,7 @@ import {
   WORDS_PER_POINT_LIMIT,
 } from './provider.js';
 import {
+  appendQualification,
   assembleCoverage,
   coverageResponseSchema,
   paragraphCount,
@@ -388,6 +389,7 @@ export function assembleFactCards(
   raw: unknown,
   blocks: string[],
   prepared = prepareFactSource(blocks),
+  includeOffsets = false,
 ) {
   const parsed = factResponseSchema.safeParse(raw);
   if (!parsed.success)
@@ -696,10 +698,9 @@ export function assembleFactCards(
     ...data,
     topics: data.topics.map((topic) => ({
       ...topic,
-      text: [
-        topic.text,
-        ...value.qualifications.filter((q) => q.topic_id === topic.id).map((q) => q.text),
-      ].join(' '),
+      text: value.qualifications
+        .filter((q) => q.topic_id === topic.id)
+        .reduce((text, q) => appendQualification(text, q.text), topic.text),
     })),
   };
   const paragraphs = paragraphCount(
@@ -722,7 +723,7 @@ export function assembleFactCards(
   }
   let result;
   try {
-    result = assembleCoverage({ ...data, groups }, blocks, fragments);
+    result = assembleCoverage({ ...data, groups }, blocks, fragments, includeOffsets);
   } catch (error) {
     if (!(error instanceof SummaryValidationError)) throw error;
     issues.push(error.message);
@@ -747,7 +748,7 @@ export function assembleFactCards(
       issues.join('\n'),
       onlyMissingStories ? result : undefined,
       undefined,
-      onlyMissingStories && issues.length === missingStories.length ? missingStories : undefined,
+      onlyMissingStories ? missingStories : undefined,
     );
   }
   return result!;

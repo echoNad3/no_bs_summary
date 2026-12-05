@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { RequestContext } from '../request-context.js';
+import type { TranscriptSegment } from '../transcript/provider.js';
 
 export const REASON_CHARACTER_LIMIT = 1200;
 export const REASON_WORD_LIMIT = 20;
@@ -350,7 +351,10 @@ export interface SummaryUsage {
   totalTokens: number;
 }
 
-export type Summary = z.infer<typeof summarySchema> & { usage?: SummaryUsage };
+export type Summary = z.infer<typeof summarySchema> & {
+  usage?: SummaryUsage;
+  startSeconds?: number[];
+};
 export type SummaryCandidate = z.infer<typeof summaryResponseSchema>;
 
 /** Keeps a rejected model response auditable without treating it as product output. */
@@ -373,4 +377,5 @@ export interface SummaryProvider {
 
 export interface SummarySource {
   transcriptLanguage: string;
+  segments?: TranscriptSegment[];
 }

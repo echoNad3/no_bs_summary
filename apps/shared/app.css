@@ -335,6 +335,12 @@ button:disabled {
   padding-bottom: 0;
 }
 
+.summary-timestamp {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
 .summary-topics {
   margin: 0;
   padding: 0;
