@@ -26,10 +26,11 @@ import { assembleCoverage, sourceBlocks, SHORT_SOURCE_WORD_LIMIT } from './cover
 
 export const GEMINI_PROMPT_VERSION = 'facts-v95-2026-12-14';
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
-const OVERLOAD_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MIN_OUTPUT_RETRY_REMAINING_MS = 5_000;
 const MIN_MODEL_RETRY_REMAINING_MS = 8_000;
 const MODEL_ATTEMPT_TIMEOUT_MS = 20_000;
+const FALLBACK_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_TOKENS = 6000;
 
 export const SYSTEM_INSTRUCTION = `Create a short, blunt summary first, then add a small WATCH / SKIM / SKIP judgment. Use only the transcript.
@@ -183,6 +184,14 @@ function realCreateFn(apiKey: string): GeminiCreateFn {
   };
 }
 
+function shouldSwitchModel(model: string, error: unknown): boolean {
+  if (model !== DEFAULT_GEMINI_MODEL) return false;
+  const status = httpStatus(error);
+  if (status !== undefined) return status === 503 || status === 408 || status === 504;
+  // The attempt timer can fire while the overall request is still healthy.
+  return error instanceof Error && /(?:Timeout|Abort|RequestAborted)Error$/u.test(error.name);
+}
+
 function isTransient(error: unknown): boolean {
   const status = httpStatus(error);
   return (
@@ -320,7 +329,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
       interaction = await createAttempt(params);
     } catch (firstError) {
       ctx.providerStatus = httpStatus(firstError);
-      switchedModel = ctx.providerStatus === 503 && this.model === DEFAULT_GEMINI_MODEL;
+      switchedModel = shouldSwitchModel(this.model, firstError);
       // The busy model's backoff applies to resubmitting to that model. Quota errors still honor Retry-After.
       const retryDelayMs = switchedModel ? 1000 : retryDelay(firstError);
       if (
@@ -335,7 +344,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
       ctx.retryReason = 'transport';
       usedRetry = true;
       try {
-        const retryModel = switchedModel ? OVERLOAD_FALLBACK_MODEL : this.model;
+        const retryModel = switchedModel ? FALLBACK_MODEL : this.model;
         interaction = await createAttempt(
           retryModel === this.model
             ? params
@@ -344,8 +353,8 @@ export class GeminiSummaryProvider implements SummaryProvider {
                 model: retryModel,
                 generation_config: thinkingConfig(retryModel),
               },
-          // After a fast overload response the alternate model may need more time.
-          switchedModel ? 30_000 : MODEL_ATTEMPT_TIMEOUT_MS,
+          // Give the backup the remaining writing time, bounded by the job deadline.
+          switchedModel ? FALLBACK_TIMEOUT_MS : MODEL_ATTEMPT_TIMEOUT_MS,
         );
       } catch (secondError) {
         ctx.providerStatus = httpStatus(secondError) ?? ctx.providerStatus;
@@ -482,31 +491,28 @@ export class GeminiSummaryProvider implements SummaryProvider {
             : params;
       const fallbackRepair = {
         ...repairParams,
-        model: OVERLOAD_FALLBACK_MODEL,
+        model: FALLBACK_MODEL,
         generation_config:
-          compression || missing
-            ? repairParams.generation_config
-            : thinkingConfig(OVERLOAD_FALLBACK_MODEL),
+          compression || missing ? repairParams.generation_config : thinkingConfig(FALLBACK_MODEL),
       };
       let repairedInteraction;
       try {
         repairedInteraction = await createAttempt(switchedModel ? fallbackRepair : repairParams);
       } catch (repairError) {
         ctx.providerStatus = httpStatus(repairError);
-        // A repair may be the first call to hit overload. Reuse its exact input
+        // A repair can also stall or hit overload. Reuse its exact input
         // and schema on the backup. Never retry a quota denial or a second failure.
         if (
           usedRetry ||
-          this.model !== DEFAULT_GEMINI_MODEL ||
-          ctx.providerStatus !== 503 ||
+          !shouldSwitchModel(this.model, repairError) ||
           ctx.signal.aborted ||
-          Date.now() + 1000 + MODEL_ATTEMPT_TIMEOUT_MS >= ctx.deadlineAt
+          Date.now() + 1000 + MIN_MODEL_RETRY_REMAINING_MS >= ctx.deadlineAt
         )
           throw repairError;
         await sleepWithinDeadline(1000, ctx.signal);
         recordRetry(ctx, 'summary');
         try {
-          repairedInteraction = await createAttempt(fallbackRepair);
+          repairedInteraction = await createAttempt(fallbackRepair, FALLBACK_TIMEOUT_MS);
         } catch (lastError) {
           ctx.providerStatus = httpStatus(lastError) ?? ctx.providerStatus;
           throw lastError;

@@ -722,25 +722,32 @@ describe('GeminiSummaryProvider', () => {
     expect(context.summaryRetries).toBe(2);
   });
 
-  it('keeps the original repair input when the primary overloads during correction', async () => {
-    vi.useFakeTimers();
-    const draft = JSON.parse(VALID_OUTPUT);
-    draft.topics[0].kind = 'attributed';
-    draft.topics[0].text = 'A discovery was identified as important.';
-    const create = vi
-      .fn()
-      .mockResolvedValueOnce({ output_text: JSON.stringify(draft) })
-      .mockRejectedValueOnce(new ApiError({ message: 'busy', status: 503 }))
-      .mockResolvedValueOnce({ output_text: VALID_OUTPUT });
-    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
-      TEST_SOURCE,
-      ctx(60000),
-    );
-    await vi.advanceTimersByTimeAsync(1000);
-    await expect(pending).resolves.toMatchObject({ verdict: 'SKIP' });
-    expect(create.mock.calls[2]![0].model).toBe('gemini-3.1-flash-lite');
-    expect(create.mock.calls[2]![0].input).toBe(create.mock.calls[1]![0].input);
-  });
+  it.each([503, 504, 'timeout'])(
+    'keeps the original repair input after a primary %s',
+    async (failure) => {
+      vi.useFakeTimers();
+      const draft = JSON.parse(VALID_OUTPUT);
+      draft.topics[0].kind = 'attributed';
+      draft.topics[0].text = 'A discovery was identified as important.';
+      const create = vi
+        .fn()
+        .mockResolvedValueOnce({ output_text: JSON.stringify(draft) })
+        .mockImplementationOnce(() =>
+          typeof failure === 'string'
+            ? new Promise(() => undefined)
+            : Promise.reject(new ApiError({ message: 'busy', status: failure })),
+        )
+        .mockResolvedValueOnce({ output_text: VALID_OUTPUT });
+      const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+        TEST_SOURCE,
+        ctx(60000),
+      );
+      await vi.advanceTimersByTimeAsync(failure === 'timeout' ? 21000 : 1000);
+      await expect(pending).resolves.toMatchObject({ verdict: 'SKIP' });
+      expect(create.mock.calls[2]![0].model).toBe('gemini-3.1-flash-lite');
+      expect(create.mock.calls[2]![0].input).toBe(create.mock.calls[1]![0].input);
+    },
+  );
 
   it('repairs an attribution failure with the complete source and the same two-call budget', async () => {
     const invalid = JSON.parse(VALID_OUTPUT);
@@ -932,6 +939,47 @@ describe('GeminiSummaryProvider', () => {
     await expect(pending).resolves.toMatchObject({ verdict: 'SKIP' });
     expect(create).toHaveBeenCalledTimes(2);
     expect(context.retryReason).toBe('transport');
+  });
+
+  it('switches after a stalled primary and lets the backup finish within the job budget', async () => {
+    vi.useFakeTimers();
+    const create = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise(() => undefined))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve({ output_text: VALID_OUTPUT }), 31_000),
+          ),
+      );
+    const context = ctx(60_000);
+    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+      TEST_SOURCE,
+      context,
+    );
+    const check = expect(pending).resolves.toMatchObject({ verdict: 'SKIP' });
+    await vi.advanceTimersByTimeAsync(52_000);
+    await check;
+    expect(create.mock.calls.map(([p]) => p.model)).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(create.mock.calls[1]![0].input).toBe(create.mock.calls[0]![0].input);
+    expect(context).toMatchObject({ modelAttempts: 2, summaryRetries: 1 });
+  });
+
+  it('stops at the shared deadline if both models hang', async () => {
+    vi.useFakeTimers();
+    const create = vi.fn(() => new Promise<never>(() => undefined));
+    const context = ctx(35_000);
+    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+      TEST_SOURCE,
+      context,
+    );
+    const check = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(35_000);
+    await check;
+    expect(create).toHaveBeenCalledTimes(2);
   });
 
   it('preserves both failure messages when the one retry also fails', async () => {
