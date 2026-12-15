@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { HostedCaptions, supadataRemaining } from '../src/transcript/hosted.js';
-import { pastedCaptions } from '../src/transcript/paste.js';
 import { createRequestContext } from '../src/request-context.js';
 
 const id = 'GkWPIssvVis';
@@ -29,7 +28,7 @@ it('converts seconds once, preserves raw caption spacing and reports the owner b
     context,
   );
   expect(mock).toHaveBeenCalledWith(
-    'https://api.fetchtranscript.com/v1/transcripts/' + id + '?format=json&lang=en',
+    'https://api.fetchtranscript.com/v1/transcripts/' + id + '?format=json',
     expect.objectContaining({ headers: { Authorization: 'Bearer test' } }),
   );
   expect(report).toHaveBeenCalledWith(99);
@@ -103,7 +102,6 @@ it('keeps native Supadata timestamps in milliseconds and never requests AI trans
 });
 it.each([
   { ...source, video_id: 'rfscVS0vtbw' },
-  { ...source, language: 'lv' },
   { ...source, segments: [] },
 ])('rejects unusable results without calling the backup', async (body) => {
   const mock = vi.fn(async () => Response.json(body));
@@ -160,13 +158,31 @@ it.each([
     new HostedCaptions('supadata', 'guest').fetchTranscript(id, context),
   ).rejects.toMatchObject({ status });
 });
-it('parses YouTube paste timestamps without inventing timestamps for plain text', async () => {
-  const sample = 'The climbing routine started with a warmup.';
-  const timed = await pastedCaptions(
-    '0:00\n' + sample + '\n1:03:04\nThe next step was practice.',
-  )?.fetchTranscript(id, context);
-  expect(timed?.segments?.at(-1)?.startMs).toBe(3784000);
-  expect((await pastedCaptions(sample)?.fetchTranscript(id, context))?.segments).toBeUndefined();
-  expect(pastedCaptions('0:00\n1:00')).toBeUndefined();
-  expect(pastedCaptions('x'.repeat(300001))).toBeUndefined();
+
+it.each(['fetchtranscript', 'supadata'] as const)(
+  'uses original Latvian captions on %s without an English probe',
+  async (provider) => {
+    const upstream = vi.fn(async (url: string) => {
+      expect(new URL(url).searchParams.has('lang')).toBe(false);
+      return Response.json(
+        provider === 'fetchtranscript'
+          ? { ...source, language: 'lv' }
+          : { ...native, lang: 'asr-lv' },
+      );
+    });
+    vi.stubGlobal('fetch', upstream);
+    const result = await new HostedCaptions(provider, 'key').fetchTranscript(id, context);
+    expect(result.language).toMatch(/lv$/);
+    expect(upstream).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('still rejects the wrong track when requesting a specific language', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => Response.json({ ...source, language: 'lv' })),
+  );
+  await expect(
+    new HostedCaptions('fetchtranscript', 'key').fetchTranscript(id, context, 'de'),
+  ).rejects.toMatchObject({ status: 404 });
 });

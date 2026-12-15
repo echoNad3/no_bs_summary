@@ -1,4 +1,4 @@
-import { ApiClientError, requestSummaryJob, summarizeVideo } from './api-client.js';
+import { ApiClientError, requestSummaryJob } from './api-client.js';
 import type { SummarizeInput, SummaryProgress, SummaryResult } from './api-client.js';
 import { videoIdFrom } from './youtube-input.js';
 
@@ -22,7 +22,6 @@ export interface PendingSummaryJob {
   regenerate: boolean;
   createdAt: number;
   accepted: boolean;
-  pasted?: string;
 }
 
 export function loadSummaryJob(key = STORAGE_KEY): PendingSummaryJob | undefined {
@@ -30,7 +29,7 @@ export function loadSummaryJob(key = STORAGE_KEY): PendingSummaryJob | undefined
     const job = JSON.parse(localStorage.getItem(key) ?? 'null') as PendingSummaryJob | null;
     if (
       job &&
-      job.pasted === undefined &&
+      !('pasted' in job) &&
       typeof job.id === 'string' &&
       typeof job.regenerate === 'boolean' &&
       typeof job.accepted === 'boolean' &&
@@ -69,7 +68,6 @@ export function startSummaryJob(
   input: SummarizeInput,
   regenerate: boolean,
   key = STORAGE_KEY,
-  pasted?: string,
 ): PendingSummaryJob {
   const job = {
     id: crypto.randomUUID(),
@@ -78,8 +76,6 @@ export function startSummaryJob(
     createdAt: Date.now(),
     accepted: false,
   };
-  // User-supplied captions never enter local storage or a durable job.
-  if (pasted) return { ...job, pasted };
   rememberSummaryJob(job, key);
   return job;
 }
@@ -99,10 +95,6 @@ export async function waitForSummaryJob(
   options: { apiBase?: string; key?: string; onProgress?: (stage: SummaryProgress) => void } = {},
 ): Promise<SummaryResult> {
   const { apiBase, key = STORAGE_KEY, onProgress } = options;
-  if (job.pasted) {
-    onProgress?.('writing');
-    return summarizeVideo(apiBase ?? '', job.input, { signal, password, transcript: job.pasted });
-  }
   let lastStage: SummaryProgress | undefined;
   const report = (stage: SummaryProgress) => {
     if (lastStage === stage) return;

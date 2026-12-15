@@ -36,7 +36,7 @@ export class HostedCaptions implements CaptionProvider {
     private readonly depleted?: (ctx: RequestContext) => Promise<boolean>,
   ) {}
 
-  fetchTranscript(id: string, ctx: RequestContext, language = 'en') {
+  fetchTranscript(id: string, ctx: RequestContext, language?: string) {
     return this.track(id, ctx, language);
   }
 

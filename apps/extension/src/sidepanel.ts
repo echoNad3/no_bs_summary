@@ -1,4 +1,4 @@
-import { captionDraft, showBalances, MAX_PASTE, offerPaste } from '../../shared/captions.js';
+import { showBalances, hideCaptionRetry } from '../../shared/captions.js';
 import {
   ApiClientError,
   CURRENT_SUMMARY_OUTPUT_VERSION,
@@ -46,18 +46,8 @@ const urlInput = requiredElement<HTMLInputElement>('url');
 const titleInput = requiredElement<HTMLInputElement>('title');
 const passwordInput = requiredElement<HTMLInputElement>('password');
 const togglePasswordButton = requiredElement<HTMLButtonElement>('toggle-password');
-const pastePanel = requiredElement<HTMLDetailsElement>('paste-panel');
-const pasted = requiredElement<HTMLTextAreaElement>('pasted-captions');
-const syncDraft = captionDraft(pasted, urlInput);
 const copyButton = requiredElement<HTMLButtonElement>('copy-transcript');
 let copying = false;
-function needsPaste() {
-  return (
-    lastFailure instanceof ApiClientError &&
-    ['CAPTION_SERVICE_CREDITS_EXHAUSTED', 'PASTE_REQUIRED'].includes(lastFailure.code) &&
-    !pasted.value.trim()
-  );
-}
 function onCopying(active: boolean) {
   copying = active;
   setBusy(!!activeRequest, activeRequestKind === 'regenerate');
@@ -100,13 +90,6 @@ let savedSummary: SavedSummary | undefined;
 const jobKey = (videoId: string): string => `nbs-extension-job:${videoId}`;
 const videoTitleLookup = new LatestVideoTitleLookup(DEFAULT_BACKEND_URL);
 
-pasted.addEventListener('input', () => {
-  clearResult();
-  errorActions.hidden = true;
-  lastFailure = undefined;
-  setStatus('');
-  setBusy(false);
-});
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   void submitSummary();
@@ -134,11 +117,13 @@ urlInput.addEventListener('paste', (event) => {
 passwordInput.addEventListener('input', () => {
   showBalances();
   connectionStatus.textContent = '';
-  if (needsPaste()) {
+  if (
+    lastFailure instanceof ApiClientError &&
+    ['INVALID_PASSWORD', 'OWNER_REQUIRED'].includes(lastFailure.code)
+  ) {
     lastFailure = undefined;
     errorActions.hidden = true;
     setStatus('');
-    setBusy(false);
   }
 });
 togglePasswordButton.addEventListener('click', togglePasswordVisibility);
@@ -216,7 +201,7 @@ async function fillFromActiveTab(): Promise<void> {
   }
 
   const changedVideo = detectedVideoId !== context.videoId;
-  if (changedVideo) showControlsForNewVideo(context.url);
+  if (changedVideo) showControlsForNewVideo();
   detectedUrl = context.url;
   detectedVideoId = context.videoId;
   urlInput.value = context.url;
@@ -240,24 +225,7 @@ async function fillFromActiveTab(): Promise<void> {
 }
 
 async function submitSummary(regenerate = false): Promise<void> {
-  if (
-    activeRequest ||
-    copying ||
-    pasted.value.length > MAX_PASTE ||
-    (!regenerate && !form.reportValidity())
-  )
-    return;
-  if (needsPaste()) {
-    pastePanel.open = true;
-    pasted.focus();
-    return;
-  }
-  if (pasted.value.trim() && pasted.value.trim().length < 30) {
-    pastePanel.open = true;
-    pasted.focus();
-    setStatus('Paste at least 30 characters of captions.', 'error');
-    return;
-  }
+  if (activeRequest || copying || (!regenerate && !form.reportValidity())) return;
   const previous = regenerate ? renderedSummary : undefined;
   if (regenerate && !previous) return;
 
@@ -276,9 +244,7 @@ async function submitSummary(regenerate = false): Promise<void> {
     return;
   }
   const key = jobKey(expectedVideoId);
-  const job =
-    (pasted.value.trim() ? undefined : loadSummaryJob(key)) ??
-    startSummaryJob(input, regenerate, key, pasted.value.trim());
+  const job = loadSummaryJob(key) ?? startSummaryJob(input, regenerate, key);
   await runSummaryJob(job, expectedVideoId);
 }
 
@@ -314,7 +280,7 @@ async function runSummaryJob(job: PendingSummaryJob, expectedVideoId: string): P
     }
     const resolvedTitle = videoIdFrom(input.url) === response.videoId ? input.title?.trim() : '';
     renderResult(response, { ...input, title: resolvedTitle || input.title });
-    if (renderedSummary && !job.pasted) {
+    if (renderedSummary) {
       savedSummary = { ...renderedSummary, savedAt: new Date().toISOString() };
       void saveLastSummary(savedSummary);
     }
@@ -326,14 +292,14 @@ async function runSummaryJob(job: PendingSummaryJob, expectedVideoId: string): P
     if (error instanceof ApiClientError && error.code === 'REQUEST_CANCELLED') return;
     if (!canResumeSummaryJob(error)) forgetSummaryJob(job.id, key);
     const code = error instanceof ApiClientError ? error.code : '';
-    retryButton.hidden = offerPaste(code);
+    retryButton.hidden = hideCaptionRetry(code);
     lastFailure = error instanceof Error ? error : new Error('Unknown client error');
     setStatus(
       error instanceof ApiClientError ? error.message : 'Something went wrong. Try again.',
       'error',
     );
     errorActions.hidden = false;
-    if (code.startsWith('FREE_') || code === 'INVALID_PASSWORD') {
+    if (code.startsWith('FREE_') || code === 'INVALID_PASSWORD' || code === 'OWNER_REQUIRED') {
       openSettings();
       passwordInput.focus();
     }
@@ -375,20 +341,11 @@ function renderResult(
 }
 
 function setBusy(busy: boolean, regenerating = false): void {
-  copyButton.disabled = busy || copying || needsPaste();
-  copyButton.textContent = pasted.value.trim() ? 'Copy pasted text' : 'Copy transcript';
+  copyButton.disabled = busy || copying;
   retryButton.disabled = copying;
-  submitButton.disabled = busy || copying || pasted.value.length > MAX_PASTE;
-  pasted.disabled = busy;
-  submitButton.textContent =
-    busy && !regenerating
-      ? 'Working…'
-      : needsPaste()
-        ? 'Paste transcript'
-        : pasted.value.trim()
-          ? 'Summarize pasted text'
-          : 'Cut the BS';
-  regenerateButton.disabled = busy || copying || needsPaste();
+  submitButton.disabled = busy || copying;
+  submitButton.textContent = busy && !regenerating ? 'Working…' : 'Cut the BS';
+  regenerateButton.disabled = busy || copying;
   regenerateLabel.textContent = busy && regenerating ? 'Regenerating…' : 'Regenerate';
   cancelButton.hidden = !busy;
   form.setAttribute('aria-busy', String(busy));
@@ -415,8 +372,7 @@ function clearDetectedVideo(): void {
   showControlsForNewVideo();
 }
 
-function showControlsForNewVideo(next = urlInput.value): void {
-  if (syncDraft(next)) pastePanel.open = false;
+function showControlsForNewVideo(): void {
   lastFailure = undefined;
   setBusy(false);
   resetTranscriptCopy();
@@ -438,11 +394,7 @@ function cancelActiveRequest(): void {
 function cancelFromButton(): void {
   if (!activeRequest) return;
   cancelActiveRequest();
-  setStatus(
-    pasted.value.trim()
-      ? 'Stopped waiting. Submit again to retry.'
-      : 'Stopped waiting. Select the summary action to resume.',
-  );
+  setStatus('Stopped waiting. Select the summary action to resume.');
 }
 
 function clearResult(): void {

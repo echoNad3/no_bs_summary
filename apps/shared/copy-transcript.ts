@@ -1,4 +1,3 @@
-import { offerPaste } from './captions.js';
 import { ApiClientError, fetchRawTranscript } from './api-client.js';
 import { videoIdFrom } from './youtube-input.js';
 
@@ -10,7 +9,6 @@ export function bindCopyTranscript(
   openSettings: () => void,
 ): () => void {
   const button = document.querySelector<HTMLButtonElement>('#copy-transcript')!;
-  const pasted = document.querySelector<HTMLTextAreaElement>('#pasted-captions')!;
   const status = document.querySelector<HTMLElement>('#transcript-status')!;
   const fallback = document.querySelector<HTMLTextAreaElement>('#transcript-text')!;
   let cached: { id: string; text: string; until: number } | undefined;
@@ -18,8 +16,7 @@ export function bindCopyTranscript(
 
   button.addEventListener('click', async () => {
     const id = videoIdFrom(url.value);
-    const local = pasted.value.trim() ? pasted.value : '';
-    if (!id && !local) {
+    if (!id) {
       status.textContent = 'Enter a valid YouTube link.';
       url.focus();
       return;
@@ -29,20 +26,18 @@ export function bindCopyTranscript(
     const request = new AbortController();
     active = request;
     fallback.hidden = true;
-    status.textContent = local ? 'Copying…' : 'Loading transcript…';
+    status.textContent = 'Loading transcript…';
     const result = (
-      local
-        ? Promise.resolve(local)
-        : cached && cached.id === id && cached.until > Date.now()
-          ? Promise.resolve(cached.text)
-          : fetchRawTranscript(apiBase, id!, {
-              password: password.value.trim(),
-              signal: request.signal,
-            })
+      cached && cached.id === id && cached.until > Date.now()
+        ? Promise.resolve(cached.text)
+        : fetchRawTranscript(apiBase, id, {
+            password: password.value.trim(),
+            signal: request.signal,
+          })
     ).then((text) => {
       request.signal.throwIfAborted();
       if (videoIdFrom(url.value) !== id) throw new Error('The video changed. Try again.');
-      if (!local && id) cached = { id, text, until: Date.now() + 600000 };
+      cached = { id, text, until: Date.now() + 600000 };
       return text;
     });
     try {
@@ -70,8 +65,7 @@ export function bindCopyTranscript(
       } catch (error) {
         if (request.signal.aborted) return;
         if (error instanceof ApiClientError) {
-          offerPaste(error.code);
-          if (error.code === 'INVALID_PASSWORD') {
+          if (error.code === 'INVALID_PASSWORD' || error.code === 'OWNER_REQUIRED') {
             openSettings();
             password.focus();
           }
@@ -97,7 +91,6 @@ export function bindCopyTranscript(
     status.textContent = '';
   };
   url.addEventListener('input', reset);
-  pasted.addEventListener('input', reset);
   password.addEventListener('input', () => {
     cached = undefined;
     reset();

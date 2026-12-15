@@ -29,6 +29,9 @@ export class KvSummaryCache implements SummaryCache {
       }
     }
 
+    // Older clients requested English captions for every video. Reuse those
+    // completed summaries without charging for a new lookup.
+    if (identity.language === 'auto') return this.read({ ...identity, language: 'en' });
     const legacyRaw = await this.kv.get(legacySummaryCacheKey(identity));
     if (legacyRaw !== null) {
       try {
@@ -65,6 +68,7 @@ function currentEntryMatches(
     cached.identity.model === identity.model &&
     cached.identity.promptVersion === identity.promptVersion &&
     cached.response.videoId === identity.videoId &&
-    sameLanguageFamily(cached.response.language, identity.language)
+    (identity.language === 'auto' ||
+      sameLanguageFamily(cached.response.language, identity.language))
   );
 }

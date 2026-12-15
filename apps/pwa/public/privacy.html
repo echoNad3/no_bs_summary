@@ -66,7 +66,7 @@
   <body>
     <main>
       <h1>Privacy</h1>
-      <p class="updated">Updated December 14, 2026</p>
+      <p class="updated">Updated December 15, 2026</p>
       <p>No ads. No analytics. No tracking. No accounts. No data sales.</p>
 
       <h2>Data used</h2>
@@ -89,14 +89,13 @@
       <h2>Processing and storage</h2>
       <p>
         The backend requests existing captions from FetchTranscript, Supadata or TranscriptAPI using
-        the video ID. Pasted captions go directly through the backend to Google Gemini without a
-        caption lookup. Gemini storage is off for summary requests. Pasted captions and their
-        summaries stay out of shared storage. For link lookups, Cloudflare KV stores the finished
-        summary, verdict, language, timing, and video ID so repeats are free. Full transcripts and
-        the app password are not stored in the app’s persistent storage on Cloudflare. Before quota
-        storage, the backend replaces the network address with a keyed hash. Cloudflare Durable
-        Objects keep usage counters and temporary link-based summary jobs so a disconnected app can
-        recover its result.
+        the video ID. Google Gemini processes the captions to create an English summary. Gemini
+        storage is off for summary requests. Cloudflare KV stores the finished summary, verdict,
+        language, timing, and video ID so repeats are free. Full transcripts and the app password
+        are not stored in the app’s persistent storage on Cloudflare. Before quota storage, the
+        backend replaces the network address with a keyed hash. Cloudflare Durable Objects keep
+        usage counters and temporary link-based summary jobs so a disconnected app can recover its
+        result.
       </p>
 
       <h2>Sharing</h2>

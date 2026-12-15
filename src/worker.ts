@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   captionServiceCreditsExhausted,
-  guestPasteRequired,
+  ownerAccessRequired,
   parseSummaryRequest,
   ProductError,
   SummaryService,
@@ -25,7 +25,7 @@ import {
   type QuotaAccess,
 } from './generation-quota.js';
 import { cacheKey, MemoryTranscriptStore } from './transcript/store.js';
-import { sameLanguageFamily, TranscriptError, videoIdSchema } from './transcript/provider.js';
+import { TranscriptError, videoIdSchema } from './transcript/provider.js';
 import {
   createRequestContext,
   requestTimedOut,
@@ -38,8 +38,6 @@ import {
   GeminiSummaryProvider,
 } from './summary/gemini.js';
 import { HostedCaptions, supadataRemaining, type CaptionProvider } from './transcript/hosted.js';
-import { pastedCaptions } from './transcript/paste.js';
-import type { TranscriptProvider } from './transcript/provider.js';
 import { TranscriptApiProvider } from './transcript/transcriptapi.js';
 import { DEFAULT_END_TO_END_TIMEOUT_MS } from './config.js';
 import { fetchYouTubeVideoMetadata } from './video-metadata.js';
@@ -247,10 +245,7 @@ async function routeRequest(
     return rawTranscript(request, url, env, deps, now, corsHeaders);
   }
 
-  if (
-    request.method === 'POST' &&
-    ['/api/summarize', '/api/summarize-transcript'].includes(url.pathname)
-  ) {
+  if (request.method === 'POST' && url.pathname === '/api/summarize') {
     return summarize(request, env, deps, now, corsHeaders);
   }
 
@@ -300,12 +295,9 @@ async function rawTranscript(
 
   const access = await requestAccess(request, env);
   const provider = captionProvider(env, access, deps);
-  if (provider.name === 'manual') throw guestPasteRequired();
-  const providerName = provider.name;
-  const englishKey = cacheKey(providerName, id.data, 'en');
-  const defaultKey = cacheKey(providerName, id.data);
-  const cached =
-    (await transcriptCache.read(englishKey)) ?? (await transcriptCache.read(defaultKey));
+  if (provider.name === 'unavailable') throw ownerAccessRequired();
+  const defaultKey = cacheKey(provider.name, id.data);
+  const cached = await transcriptCache.read(defaultKey);
   if (cached?.rawText)
     return json(200, { text: cached.rawText, language: cached.language }, headers);
 
@@ -334,14 +326,7 @@ async function rawTranscript(
 
     const result = await withinDeadline(provider.fetchRawTranscript(id.data, context), context);
     try {
-      await withinDeadline(
-        transcriptCache.write(
-          sameLanguageFamily(result.language, 'en') ? englishKey : defaultKey,
-          result,
-        ),
-        context,
-        250,
-      );
+      await withinDeadline(transcriptCache.write(defaultKey, result), context, 250);
     } catch (error) {
       console.warn(
         JSON.stringify({
@@ -365,7 +350,7 @@ async function rawTranscript(
       );
     }
     if (error instanceof Error && /no captions/iu.test(error.message)) {
-      throw new ProductError(404, 'NO_CAPTIONS', 'No captions are available for this video.');
+      throw new ProductError(404, 'NO_CAPTIONS', 'Couldn’t find readable captions for this video.');
     }
     throw new ProductError(
       502,
@@ -420,18 +405,7 @@ async function summarize(
   const access = await requestAccess(request, env);
 
   enforceSummaryRateLimit(request, deps, now());
-  const manual = new URL(request.url).pathname === '/api/summarize-transcript';
-  const input = await readJsonBody(request, manual ? 1200000 : MAX_BODY_BYTES);
-  const pasted = manual
-    ? pastedCaptions((input as { transcript?: unknown } | null)?.transcript)
-    : undefined;
-  if (manual && !pasted)
-    throw new ProductError(
-      400,
-      'INVALID_TRANSCRIPT',
-      'Paste between 30 and 300,000 characters of caption text.',
-    );
-
+  const input = await readJsonBody(request);
   const result = await runSummary(
     input,
     env,
@@ -440,7 +414,6 @@ async function summarize(
     (requestTime) => generationQuotaRequestFor(request, env, requestTime),
     undefined,
     now,
-    pasted,
   );
   return json(200, result, { ...corsHeaders, 'Cache-Control': 'no-store' });
 }
@@ -466,9 +439,8 @@ async function runSummary(
   getQuota: (requestTime: number) => GenerationQuotaRequest | Promise<GenerationQuotaRequest>,
   onProgress?: SummaryRequestOptions['onProgress'],
   now: () => number = Date.now,
-  pasted?: TranscriptProvider,
 ): Promise<SummarizeResponse & { delivery?: { summaryCacheHit: boolean; requestMs: number } }> {
-  const service = deps.service ?? getService(env, access, deps, pasted);
+  const service = deps.service ?? getService(env, access, deps);
   const reservationId = access === 'free' ? deps.requestId : undefined;
   let reserved = false;
   const requestOptions: SummaryRequestOptions = {
@@ -531,6 +503,7 @@ function isRefundableSummaryFailure(error: unknown): boolean {
   if (!(error instanceof ProductError)) return false;
   return [
     'TRANSCRIPT_FAILED',
+    'NO_CAPTIONS',
     'CAPTION_SERVICE_CREDITS_EXHAUSTED',
     'TRANSCRIPT_TIMEOUT',
     'TRANSCRIPT_CACHE_FAILED',
@@ -903,7 +876,7 @@ export async function passwordMatches(
   return difference === 0;
 }
 
-async function readJsonBody(request: Request, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
+async function readJsonBody(request: Request): Promise<unknown> {
   const contentType = request.headers.get('content-type') ?? '';
   if (!contentType.toLowerCase().startsWith('application/json')) {
     throw new ProductError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Use application/json.');
@@ -917,7 +890,7 @@ async function readJsonBody(request: Request, maxBytes = MAX_BODY_BYTES): Promis
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxBytes) {
+      if (size > MAX_BODY_BYTES) {
         await reader.cancel();
         throw new ProductError(413, 'REQUEST_TOO_LARGE', 'Request body is too large.');
       }
@@ -1049,7 +1022,7 @@ function captionProvider(env: WorkerEnv, access: QuotaAccess, deps: WorkerDeps):
     const unavailable = async (): Promise<never> => {
       throw new TranscriptError('Guest lookup unavailable.', 403);
     };
-    return { name: 'manual', fetchTranscript: unavailable, fetchRawTranscript: unavailable };
+    return { name: 'unavailable', fetchTranscript: unavailable, fetchRawTranscript: unavailable };
   }
   const legacy = env.TRANSCRIPTAPI_API_KEY?.trim();
   if (!legacy)
@@ -1061,7 +1034,6 @@ export function getService(
   env: WorkerEnv,
   access: QuotaAccess = 'free',
   deps: WorkerDeps = {},
-  pasted?: TranscriptProvider,
 ): SummaryService {
   const geminiKey = env.GEMINI_API_KEY?.trim();
   if (!geminiKey) {
@@ -1074,17 +1046,10 @@ export function getService(
   const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const timeoutMs = configuredLimit(env.END_TO_END_TIMEOUT_MS) ?? DEFAULT_END_TO_END_TIMEOUT_MS;
   return new SummaryService({
-    transcriptProvider: pasted ?? captionProvider(env, access, deps),
+    transcriptProvider: captionProvider(env, access, deps),
     summaryProvider: new GeminiSummaryProvider(geminiKey, model),
-    cache: pasted ? new MemoryTranscriptStore() : transcriptCache,
-    summaryCache: pasted
-      ? {
-          async read() {
-            return undefined;
-          },
-          async write() {},
-        }
-      : new KvSummaryCache(env.SUMMARIES),
+    cache: transcriptCache,
+    summaryCache: new KvSummaryCache(env.SUMMARIES),
     summaryModel: model,
     summaryPromptVersion: GEMINI_PROMPT_VERSION,
     timeoutMs,

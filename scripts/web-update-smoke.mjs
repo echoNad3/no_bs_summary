@@ -117,24 +117,7 @@ try {
   assert.equal(await page.locator('#result').isHidden(), true);
   assert.equal(summaryRequests, 1);
   report.checks.idleUpdatePreservesDraftWithoutRegeneration = true;
-  const draft = 'Private draft for the current video. Keep the text in memory.';
-  await page.locator('#paste-panel summary').click();
-  await page.locator('#pasted-captions').fill(draft);
-  await installUpdateRecorder(page, 'caption-draft');
-  serviceWorkerVersion = 4;
-  await page.evaluate(async () => {
-    await (await navigator.serviceWorker.ready).update();
-  });
-  await page.waitForFunction(() => globalThis.__nbsControllerChanges >= 1);
-  assert.equal(await page.locator('#pasted-captions').inputValue(), draft);
-  assert.equal(
-    await page.evaluate(() =>
-      JSON.stringify([localStorage, sessionStorage]).includes('Private draft'),
-    ),
-    false,
-  );
-  assert.equal(summaryRequests, 1);
-  report.checks.draftSurvivesUpdateWithoutStorage = true;
+  assert.equal(await page.locator('#paste-panel, #pasted-captions').count(), 0);
 
   await context.close();
   context = await browser.newContext({ viewport: { width: 360, height: 800 } });

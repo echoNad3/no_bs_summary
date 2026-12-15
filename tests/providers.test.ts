@@ -41,7 +41,7 @@ describe('TranscriptApiProvider', () => {
     const calledUrl = String(mock.mock.calls[0]?.[0]);
     expect(calledUrl).toContain('/api/v2/youtube/transcript');
     expect(calledUrl).toContain(`video_url=${ID}`);
-    expect(calledUrl).toContain('language=en');
+    expect(calledUrl).not.toContain('language=');
     expect(calledUrl).toContain('format=json');
     expect(calledUrl).toContain('include_timestamp=true');
     expect(calledUrl).toContain('send_metadata=false');

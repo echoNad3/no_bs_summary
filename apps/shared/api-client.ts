@@ -88,7 +88,6 @@ export interface SummarizeOptions {
   timeoutMs?: number;
   /** Requests fresh model output while retaining the normal cache identity. */
   regenerate?: boolean;
-  transcript?: string;
 }
 
 export const DEFAULT_SUMMARY_REQUEST_TIMEOUT_MS = 70_000;
@@ -118,7 +117,7 @@ export async function summarizeVideo(
 ): Promise<SummaryResult> {
   const payload = await requestVideoResult(
     apiBase,
-    options.transcript ? '/api/summarize-transcript' : '/api/summarize',
+    '/api/summarize',
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -126,7 +125,6 @@ export async function summarizeVideo(
       body: JSON.stringify({
         url: input.url,
         language: input.language,
-        ...(options.transcript ? { transcript: options.transcript } : {}),
         ...(options.regenerate ? { regenerate: true } : {}),
       }),
     },

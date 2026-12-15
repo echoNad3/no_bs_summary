@@ -7,8 +7,8 @@ A phone-first YouTube summarizer with blunt `WATCH`, `SKIM`, or `SKIP` verdicts.
 [Download the Android APK](https://github.com/echoNad3/no_bs_summary/releases/latest/download/app-debug.apk)
 
 - Accepts pasted links and Android shares from YouTube or ReVanced.
-- Uses existing captions. If automatic lookup fails, paste the video's transcript alongside its link.
-- Copies the full caption text directly from a video link. A fresh caption lookup uses one existing usage allowance. Copying pasted captions uses no allowance. A repeated lookup can reuse captions in memory for up to ten minutes.
+- Uses the video's original captions, including auto-generated tracks, and writes the summary in English. No English caption track is needed.
+- Copies the full caption text directly from a video link. A fresh caption lookup uses one existing usage allowance. A repeated lookup can reuse captions in memory for up to ten minutes.
 - Gives exactly three paragraphs for transcripts up to 800 words. Longer sources use three to five based on story count, teaching themes and the space needed for evidence and caveats, keeping related developments together and separate news stories represented.
 - Reopens completed summaries from the shared Cloudflare cache.
 - Allows five passwordless live summary attempts or uncached transcript lookups per network each month, inside a shared monthly pool of 50.
@@ -20,9 +20,8 @@ A phone-first YouTube summarizer with blunt `WATCH`, `SKIM`, or `SKIP` verdicts.
 The production Wrangler configuration requires both `FETCHTRANSCRIPT_API_KEY` and `SUPADATA_API_KEY` in addition to the existing password and Gemini secrets. Supply both before deployment. Never include these keys in client builds. See `.dev.vars.example` for local settings.
 
 - With both keys, owners use FetchTranscript. Supadata handles guests and takes over for owners on exhaustion, throttling, rejected credentials, timeouts or network and server errors. Supadata requests always use native captions.
-- If the runtime only has one of these keys, guests can still open cached summaries or paste a transcript. Their automatic lookups cannot spend the owner's credits. If neither key is configured, the legacy TranscriptAPI key remains supported.
+- If the runtime only has one of these keys, guests can still open cached summaries. Their automatic lookups cannot spend the owner's credits. If neither key is configured, the legacy TranscriptAPI key remains supported.
 - Settings shows owners the remaining caption credits and last check time for each service. Supadata supports a live balance check. FetchTranscript updates on lookups. A recorded zero skips that service until the next UTC month or 24 hours, whichever comes first, unless a newer balance is available. These are separate from the app's daily and guest quotas.
-- Paste transcript accepts 30 to 300,000 characters with optional YouTube timestamps. It uses a summary allowance but no caption credit. Keep the screen open. These requests skip durable jobs and shared caches. Editing the timestamp preserves your paste. Switching videos clears it.
 - A wrong owner password stops a request. Clear the password to deliberately use guest access.
 
 ## Android

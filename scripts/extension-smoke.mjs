@@ -238,12 +238,6 @@ try {
   await waitForText(pwaPage.locator('#free-user-usage'), '5/5 left');
   await waitForText(pwaPage.locator('#free-shared-usage'), '50/50 left');
   assert.equal(
-    await pwaPage
-      .locator('#settings-dialog a[href*="support.google.com/youtube/answer/15930243"]')
-      .isVisible(),
-    true,
-  );
-  assert.equal(
     await pwaPage.locator('#settings-dialog a[href*="github.com/echoNad3"]').isVisible(),
     true,
   );
@@ -449,12 +443,6 @@ try {
   await waitForText(sidePanelPage.locator('#free-user-usage'), '4/5 left');
   await waitForText(sidePanelPage.locator('#free-shared-usage'), '42/50 left');
   assert.equal(
-    await sidePanelPage
-      .locator('#settings-dialog a[href*="support.google.com/youtube/answer/15930243"]')
-      .isVisible(),
-    true,
-  );
-  assert.equal(
     await sidePanelPage.locator('#settings-dialog a[href*="github.com/echoNad3"]').isVisible(),
     true,
   );
@@ -635,88 +623,31 @@ try {
   report.checks.safeDiagnostics = true;
 
   for (const page of [pwaPage, sidePanelPage]) {
-    const sample = '0:00\nPrivate caption text for the pasted transcript smoke check.';
-    await page.route('**/api/summarize-transcript', async (route) => {
-      const body = route.request().postDataJSON();
-      assert.equal(body.transcript, sample);
-      assert.equal(body.url, youtubeUrl);
-      await route.fulfill({
-        status: 200,
-        json: summaryFixture,
-        headers: { 'access-control-allow-origin': '*' },
-      });
-    });
-    await page.locator('#url').fill('');
-    await page.locator('#paste-panel summary').click();
-    const paste = page.locator('#pasted-captions');
-    await paste.evaluate((field) => {
-      field.value = 'x'.repeat(300001);
-      field.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    assert.equal((await paste.inputValue()).length, 300001);
-    assert.equal(await page.locator('#submit').isDisabled(), true);
-    assert.match(await page.locator('#paste-count').innerText(), /Nothing was cut/);
-    await paste.fill(sample);
-    const before = requests.filter((u) => u.includes('/api/transcript?')).length;
-    await page.evaluate(() => {
-      Object.defineProperty(navigator, 'clipboard', {
-        configurable: true,
-        value: {
-          writeText: async (text) => {
-            globalThis.__nbsRawCopy = text;
-            await new Promise((resolve) => {
-              globalThis.__finishCopy = resolve;
-            });
-          },
-        },
-      });
-    });
-    await page.locator('#copy-transcript').click();
-    await page.waitForFunction(() => !!globalThis.__finishCopy);
-    assert.equal(await page.locator('#submit').isDisabled(), true);
-    await page.evaluate(() => globalThis.__finishCopy());
-    await waitForText(page.locator('#transcript-status'), 'Transcript copied.');
-    assert.equal(await page.evaluate(() => globalThis.__nbsRawCopy), sample);
-    assert.equal(requests.filter((u) => u.includes('/api/transcript?')).length, before);
-    await page.locator('#url').fill(youtubeUrl + '&t=60');
-    await page.locator('#url').fill(youtubeUrl);
-    assert.equal(await paste.inputValue(), sample);
-    await assertNoHorizontalOverflow(page);
-    await page.locator('#submit').click();
-    await waitForText(page.locator('#status'), 'Summary ready.');
-    assert.equal(
-      await page.evaluate(() => JSON.stringify(localStorage).includes('Private caption text')),
-      false,
-    );
+    assert.equal(await page.locator('#paste-panel, #pasted-captions').count(), 0);
     await page.locator('#url').fill(secondYoutubeUrl);
-    assert.equal(await page.locator('#pasted-captions').inputValue(), '');
-    await page.route(
-      '**/api/summary-job',
-      (route) =>
-        route.fulfill({
-          status: 503,
-          headers: { 'access-control-allow-origin': '*' },
-          json: {
-            error: {
-              code: 'CAPTION_SERVICE_CREDITS_EXHAUSTED',
-              message: 'Paste the transcript instead.',
-            },
-          },
-        }),
-      { times: 1 },
-    );
-    await page.locator('#submit').click();
-    await waitForText(page.locator('#status'), 'Paste the transcript instead.');
-    assert.equal(await page.locator('#retry-request').isHidden(), true);
-    assert.equal(await paste.isVisible(), true);
-    assert.equal(await page.locator('#submit').innerText(), 'Paste transcript');
-    await page.locator('#submit').click();
-    assert.equal(await paste.evaluate((field) => document.activeElement === field), true);
-    await paste.fill(sample);
-    assert.equal(await page.locator('#submit').innerText(), 'Summarize pasted text');
-    await paste.fill('');
+    for (const [status, code, message] of [
+      [404, 'NO_CAPTIONS', 'Couldn’t find readable captions for this video.'],
+      [503, 'CAPTION_SERVICE_CREDITS_EXHAUSTED', 'The caption service is out of credits.'],
+    ]) {
+      await page.route(
+        '**/api/summary-job',
+        (route) =>
+          route.fulfill({
+            status,
+            headers: { 'access-control-allow-origin': '*' },
+            json: { error: { code, message } },
+          }),
+        { times: 1 },
+      );
+      await page.locator('#submit').click();
+      await waitForText(page.locator('#status'), message);
+      assert.equal(await page.locator('#retry-request').isHidden(), true);
+      assert.equal(await page.locator('#submit').innerText(), 'Cut the BS');
+      assert.equal(await page.locator('#copy-transcript').innerText(), 'Copy transcript');
+      await assertNoHorizontalOverflow(page);
+    }
   }
-  report.checks.pastedCaptions = true;
+  report.checks.simpleCaptionError = true;
   const sharedPage = await context.newPage();
   await sharedPage.setViewportSize({ width: 412, height: 915 });
   await sharedPage.goto(
@@ -769,15 +700,17 @@ try {
   );
   assert.deepEqual(unexpectedRequestFailures, []);
 
-  const unexpectedResponses = responses.filter(
-    ({ url, status }) =>
-      !(url === productionApiUrl && status === 502) &&
-      !([productionApiUrl, localJobUrl].includes(url) && status === 503),
-  );
-  assert.deepEqual(unexpectedResponses, []);
+  assert.deepEqual(responses, [
+    { url: productionApiUrl, status: 502 },
+    ...[localJobUrl, productionApiUrl].flatMap((url) => [
+      { url, status: 404 },
+      { url, status: 503 },
+    ]),
+  ]);
   const unexpectedConsoleErrors = consoleErrors.filter(
     ({ text, url }) =>
       !/Failed to load resource.*400 \(Bad Request\)/iu.test(text) &&
+      !/Failed to load resource.*404 \(Not Found\)/iu.test(text) &&
       !/Failed to load resource.*503 \(Service Unavailable\)/iu.test(text) &&
       !/Failed to load resource.*502 \(Bad Gateway\)/iu.test(text) &&
       !(url === `${baseUrl}/` && /ERR_INTERNET_DISCONNECTED/iu.test(text)),
@@ -1061,11 +994,7 @@ async function assertSettingsPolish(page, expectPhoneWidth = false) {
   assert.equal(geometry.statusSize, geometry.quotaSize);
   if (geometry.buildSize !== undefined) assert.equal(geometry.statusSize, geometry.buildSize);
   assert.equal(geometry.headingSize, geometry.resourceSize);
-  assert.deepEqual(geometry.resourceOrder, [
-    'Chrome extension',
-    'GitHub repo',
-    'Find a transcript',
-  ]);
+  assert.deepEqual(geometry.resourceOrder, ['Chrome extension', 'GitHub repo']);
 }
 
 async function assertHeaderControlsAligned(page) {

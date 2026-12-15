@@ -240,7 +240,7 @@ describe('raw transcript route', () => {
         new Request('https://app.example.workers.dev/api/transcript?id=GkWPIssvVis'),
       ]) {
         const res = await handleRequest(request, env, deps);
-        expect(await res.json()).toMatchObject({ error: { code: 'PASTE_REQUIRED' } });
+        expect(await res.json()).toMatchObject({ error: { code: 'OWNER_REQUIRED' } });
       }
       expect(upstream).not.toHaveBeenCalled();
       expect(deps.generationQuota.consumeCalls).toBe(0);
@@ -312,6 +312,18 @@ describe('raw transcript route', () => {
 });
 
 describe('KvSummaryCache', () => {
+  it('reuses an original-language result without mixing explicit tracks or losing older English results', async () => {
+    const cache = new KvSummaryCache(new FakeKv());
+    const automatic = { ...identity, language: 'auto' };
+    await cache.write(identity, response);
+    expect(await cache.read(automatic)).toEqual(response);
+    const latvian = { ...response, language: 'asr-lv' };
+    await cache.write(automatic, latvian);
+    expect(await cache.read(automatic)).toEqual(latvian);
+    expect(await cache.read(identity)).toEqual(response);
+    expect(await cache.read({ ...identity, language: 'de' })).toBeUndefined();
+  });
+
   it('round-trips the complete response and misses on corrupt or mismatched entries', async () => {
     const kv = new FakeKv();
     const cache = new KvSummaryCache(kv);

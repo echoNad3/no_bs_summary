@@ -13,7 +13,7 @@ export const legacySummaryCacheIdentitySchema = z.object({
 
 export const summaryCacheIdentitySchema = z.object({
   videoId: videoIdSchema,
-  language: languageSchema,
+  language: z.union([z.literal('auto'), languageSchema]),
   model: z.string().trim().min(1).max(200),
   promptVersion: z.string().trim().min(1).max(200),
 });

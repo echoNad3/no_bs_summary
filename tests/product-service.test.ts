@@ -291,9 +291,9 @@ describe('SummaryService', () => {
     await expect(
       service({ transcript }).instance.summarize({ url: 'https://youtu.be/dQw4w9WgXcQ' }),
     ).rejects.toMatchObject({
-      code: 'TRANSCRIPT_FAILED',
-      statusCode: 502,
-      message: 'No captions are available for this video.',
+      code: 'NO_CAPTIONS',
+      statusCode: 404,
+      message: 'Couldn’t find readable captions for this video.',
       diagnostics: { stage: 'transcript', activeStage: 'transcript-fetch' },
     });
 

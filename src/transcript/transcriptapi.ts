@@ -44,7 +44,7 @@ export class TranscriptApiProvider implements TranscriptProvider {
   fetchTranscript(
     videoId: string,
     ctx: RequestContext,
-    requestedLanguage = 'en',
+    requestedLanguage?: string,
   ): Promise<TranscriptResult> {
     return this.fetchTrack(videoId, ctx, requestedLanguage);
   }

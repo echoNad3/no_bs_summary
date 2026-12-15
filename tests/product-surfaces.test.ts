@@ -80,7 +80,7 @@ describe('local MVP manifests', () => {
     expect(manifest).toMatchObject({
       manifest_version: 3,
       name: 'No BS Summary',
-      version: '0.9.5',
+      version: '0.9.6',
       minimum_chrome_version: '114',
       permissions: ['sidePanel', 'storage'],
       background: { service_worker: 'background.js', type: 'module' },
@@ -118,7 +118,7 @@ describe('local MVP manifests', () => {
     );
     const policy = privacy.replace(/\s+/gu, ' ');
     expect(policy).toContain('Full transcripts and the app password are not stored');
-    expect(policy).toContain('Pasted captions and their summaries stay out of shared storage');
+    expect(policy).not.toContain('Pasted captions');
     expect(policy).toContain('FetchTranscript, Supadata');
   });
 
@@ -200,7 +200,7 @@ describe('local MVP manifests', () => {
 
   it('precaches the built JS and CSS needed for a first offline launch', async () => {
     const worker = await fs.readFile('apps/pwa/public/sw.js', 'utf8');
-    expect(worker).toContain("const CACHE = 'nbs-shell-v26'");
+    expect(worker).toContain("const CACHE = 'nbs-shell-v27'");
     expect(worker).toContain("event.data?.type === 'SKIP_WAITING'");
     expect(worker).toContain('/\\.(?:css|js)$/u');
     expect(worker).toContain("'/icons/icon-192.svg'");
@@ -254,16 +254,17 @@ describe('local MVP manifests', () => {
       'https://chromewebstore.google.com/detail/no-bs-summary/fnphiadakmbpimdclfohfpbbliejhnmc',
     );
     expect(pwa).toContain('https://github.com/echoNad3/no_bs_summary');
-    expect(pwa).toContain('https://support.google.com/youtube/answer/15930243');
+    for (const html of [pwa, extension]) {
+      expect(html).not.toMatch(/paste-panel|pasted-captions|Find a transcript|Paste transcript/i);
+      expect(html).toContain('id="copy-transcript"');
+    }
     expect(pwa.indexOf('>Chrome extension')).toBeLessThan(pwa.indexOf('>GitHub repo'));
-    expect(pwa.indexOf('>GitHub repo')).toBeLessThan(pwa.indexOf('>Find a transcript'));
     expect(extension).not.toContain('id="lock-video"');
     expect(extension).toContain('class="manual-link-field"');
     expect(extension).toContain(
       'https://chromewebstore.google.com/detail/no-bs-summary/fnphiadakmbpimdclfohfpbbliejhnmc',
     );
     expect(extension.indexOf('>Chrome extension')).toBeLessThan(extension.indexOf('>GitHub repo'));
-    expect(extension.indexOf('>GitHub repo')).toBeLessThan(extension.indexOf('>Find a transcript'));
   });
 
   it('keeps one canonical logo source and current palette across product surfaces', async () => {

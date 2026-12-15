@@ -35,7 +35,7 @@ export class PipelineError extends Error {
 
 export interface PipelineInput {
   videoId: string;
-  language: string;
+  language?: string;
 }
 
 export interface PipelineOptions {

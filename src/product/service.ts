@@ -79,11 +79,11 @@ export class ProductError extends Error {
   }
 }
 
-export function guestPasteRequired(): ProductError {
+export function ownerAccessRequired(): ProductError {
   return new ProductError(
     403,
-    'PASTE_REQUIRED',
-    'Automatic captions need owner access. Paste the transcript or enter your password in Settings.',
+    'OWNER_REQUIRED',
+    'Guest caption access is unavailable. Enter the owner password in Settings.',
   );
 }
 
@@ -93,7 +93,7 @@ export function captionServiceCreditsExhausted(
   return new ProductError(
     503,
     'CAPTION_SERVICE_CREDITS_EXHAUSTED',
-    "The app's caption service is out of credits. Paste the transcript or wait for credits to reset.",
+    "The app's caption service is out of credits. Try again after the monthly reset.",
     undefined,
     { ...diagnostics, providerStatus: 402 },
   );
@@ -112,7 +112,9 @@ export class SummaryService {
 
     const identity: SummaryCacheIdentity = {
       videoId,
-      language: input.language,
+      // Shipped clients send "en" for English output. The original caption
+      // track can be in any language. Keep explicit non-English track requests.
+      language: input.language.toLowerCase() === 'en' ? 'auto' : input.language,
       model: this.options.summaryModel,
       promptVersion: this.options.summaryPromptVersion,
     };
@@ -148,7 +150,7 @@ export class SummaryService {
         }
       }
 
-      const pending = this.generateAndSave(input, videoId, identity, requestOptions, context);
+      const pending = this.generateAndSave(videoId, identity, requestOptions, context);
       this.inFlight.set(key, pending);
       try {
         const result = await pending;
@@ -172,7 +174,10 @@ export class SummaryService {
         if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
       }
     } catch (error) {
-      if (error instanceof ProductError && error.statusCode >= 500) {
+      if (
+        error instanceof ProductError &&
+        (error.statusCode >= 500 || error.code === 'NO_CAPTIONS')
+      ) {
         throw new ProductError(
           error.statusCode,
           error.code,
@@ -227,13 +232,12 @@ export class SummaryService {
   }
 
   private async generateAndSave(
-    input: SummarizeRequest,
     videoId: string,
     identity: SummaryCacheIdentity,
     requestOptions: SummaryRequestOptions,
     context: RequestContext,
   ): Promise<SummarizeResponse> {
-    if (this.options.transcriptProvider.name === 'manual') throw guestPasteRequired();
+    if (this.options.transcriptProvider.name === 'unavailable') throw ownerAccessRequired();
     if (requestOptions.beforeGenerate) {
       markStage(context, 'quota');
       const startedAt = Date.now();
@@ -260,7 +264,7 @@ export class SummaryService {
       generated = await runSummaryPipeline(
         {
           videoId,
-          language: input.language,
+          language: identity.language === 'auto' ? undefined : identity.language,
         },
         {
           transcriptProvider: this.options.transcriptProvider,
@@ -370,10 +374,10 @@ function productErrorFromPipeline(error: PipelineError, context: RequestContext)
     if (diagnostics.providerStatus === 402) return captionServiceCreditsExhausted(diagnostics);
     const noCaptions = /no (?:usable )?captions?\b/iu.test(error.message);
     return new ProductError(
-      502,
-      'TRANSCRIPT_FAILED',
+      noCaptions ? 404 : 502,
+      noCaptions ? 'NO_CAPTIONS' : 'TRANSCRIPT_FAILED',
       noCaptions
-        ? 'No captions are available for this video.'
+        ? 'Couldn’t find readable captions for this video.'
         : "Could not get this video's captions. Try again.",
       undefined,
       { ...diagnostics, ...(noCaptions ? { captionsUnavailable: true } : {}) },

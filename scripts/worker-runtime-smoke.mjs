@@ -39,6 +39,8 @@ const worker = new Miniflare(
     },
     outboundService: async (request) => {
       const url = new URL(request.url);
+      if (url.hostname === 'api.fetchtranscript.com' || url.hostname === 'api.supadata.ai')
+        assert.equal(url.searchParams.has('lang'), false);
       if (url.hostname === 'api.fetchtranscript.com') {
         assert.equal(request.headers.get('authorization'), 'Bearer test-owner-captions');
         assert.equal(url.pathname, '/v1/transcripts/abcdefghijk');
@@ -63,10 +65,10 @@ const worker = new Miniflare(
             { status: 429 },
           );
         return Response.json({
-          lang: 'en',
+          lang: 'lv',
           content: [
             {
-              text: 'A team discovered a water leak in the town library. The librarian closed the reading room while crews repaired the pipe. The reading room reopened on Monday after a successful inspection.',
+              text: 'Pilsētas bibliotēkā atklāja ūdens noplūdi. Kamēr meistari laboja cauruli, bibliotekāre slēdza lasītavu. Pēc veiksmīgas pārbaudes lasītavu pirmdien atkal atvēra.',
               offset: 0,
               duration: 12000,
             },
@@ -77,6 +79,8 @@ const worker = new Miniflare(
         const params = await request.json();
         assert.equal(params.model, 'gemini-3.5-flash-lite');
         assert.equal(params.generation_config.thinking_level, 'medium');
+        assert.match(params.input, /SOURCE TRANSCRIPT LANGUAGE:\nlv/);
+        assert.match(params.input, /Pilsētas bibliotēkā atklāja ūdens noplūdi/);
         modelCalls += 1;
         await modelGate;
         return Response.json({
@@ -155,6 +159,7 @@ try {
     return status.status === 200;
   });
   assert.equal(completed.status, 'done');
+  assert.equal(completed.result.language, 'lv');
   assert.equal(completed.result.videoId, 'Gb9H4eozG7M');
   assert.deepEqual(completed.result.startSeconds, [0, 0, 0]);
   assert.match(completed.result.summary, /reopened on Monday/iu);
@@ -176,8 +181,9 @@ try {
     const response = await dispatch(jobPath, { headers: missingHeaders });
     const payload = await response.json();
     if (response.status === 202) return false;
-    assert.equal(response.status, 502);
-    assert.equal(payload.error.message, 'No captions are available for this video.');
+    assert.equal(response.status, 404);
+    assert.equal(payload.error.code, 'NO_CAPTIONS');
+    assert.equal(payload.error.message, 'Couldn’t find readable captions for this video.');
     return true;
   });
   const quotas = await worker.getDurableObjectNamespace('GENERATION_QUOTA');
@@ -230,25 +236,14 @@ try {
   assert.equal(transcriptCalls, 3);
   assert.equal(modelCalls, 1);
 
-  const paste = (transcript) =>
-    dispatch('/api/summarize-transcript', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url: 'https://youtu.be/Gb9H4eozG7M', transcript }),
-    });
-  assert.equal((await paste('0:00')).status, 400);
-  const before = await kv.list();
-  const manual = await paste(
-    '0:00\nA team discovered a water leak in the town library. The librarian closed the reading room while crews repaired the pipe. The reading room reopened on Monday after a successful inspection.',
-  );
-  assert.equal(manual.status, 200);
-  assert.equal(modelCalls, 2);
+  assert.equal((await dispatch('/api/summarize-transcript', post)).status, 404);
+  const cached = await dispatch('/api/summarize', post);
+  assert.equal(cached.status, 200);
+  assert.equal((await cached.json()).language, 'lv');
+  assert.equal(modelCalls, 1);
   assert.equal(transcriptCalls, 3);
-  assert.deepEqual((await kv.list()).keys, before.keys);
-  assert.equal((await dispatch('/api/summarize', post)).status, 200);
-  assert.equal(modelCalls, 2);
-  const afterPaste = await (await dispatch('/api/status')).json();
-  assertCounter(afterPaste.freeGeneration.user, { used: 2, limit: 5, remaining: 3 });
+  const afterReplay = await (await dispatch('/api/status')).json();
+  assertCounter(afterReplay.freeGeneration.user, { used: 1, limit: 5, remaining: 4 });
 
   console.log(
     'Worker runtime smoke: progress, timestamp mapping, reconnect, and one-time allowance refunds passed.',
