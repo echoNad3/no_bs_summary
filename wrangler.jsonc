@@ -30,7 +30,7 @@
     ],
   },
   "secrets": {
-    "required": ["APP_PASSWORD", "GEMINI_API_KEY", "TRANSCRIPTAPI_API_KEY"],
+    "required": ["APP_PASSWORD", "GEMINI_API_KEY", "FETCHTRANSCRIPT_API_KEY", "SUPADATA_API_KEY"],
   },
   "vars": {
     "GEMINI_MODEL": "gemini-3.5-flash-lite",

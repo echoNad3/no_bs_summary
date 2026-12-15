@@ -19,6 +19,10 @@ describe('Android update versioning', () => {
   });
 
   it('installs only the current downloaded build and never a downgrade', () => {
+    expect(isDownloadedBuildInstallable({ status: 'ready', build: 11 }, 11, 12)).toBe(false);
+    expect(isDownloadedBuildInstallable({ status: 'permission-required', build: 11 }, 11, 12)).toBe(
+      false,
+    );
     expect(isDownloadedBuildInstallable({ status: 'ready', build: 12 }, 12, 11)).toBe(true);
     expect(isDownloadedBuildInstallable({ status: 'permission-required', build: 12 }, 12, 11)).toBe(
       true,

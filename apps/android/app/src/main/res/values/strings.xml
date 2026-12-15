@@ -2,6 +2,8 @@
 <resources>
     <string name="app_name">No BS Summary</string>
     <string name="title_activity_main">No BS Summary</string>
-    <string name="package_name">dev.echonad3.nobssummary</string>
-    <string name="custom_url_scheme">dev.echonad3.nobssummary</string>
+    <string name="connection_title">Couldn’t load No BS Summary</string>
+    <string name="connection_help">Check your internet connection and try again.</string>
+    <string name="server_help">The server couldn’t load the app. Try again in a moment.</string>
+    <string name="retry_load">Try again</string>
 </resources>

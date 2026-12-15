@@ -9,7 +9,7 @@ import {
   appendQualification,
   assembleCoverage,
   coverageResponseSchema,
-  paragraphCount,
+  layoutParagraphCount,
   regroup,
   sourcePassages,
 } from './coverage.js';
@@ -540,6 +540,16 @@ export function assembleFactCards(
     const groupEvidence = groupTopics.flatMap((t) => t.evidence);
     // A long tutorial can explain a tool and revisit its setup troubleshooting
     // a few minutes later. Material denials still use the local source boundary.
+    const end = Math.max(...groupEvidence);
+    const closingCaveat =
+      qualification.evidence === end + 2 &&
+      !prepared.required.some((id) => Math.abs(id - qualification.evidence) <= 1) &&
+      !prepared.transitions.some((id) => id > end && id <= qualification.evidence) &&
+      !value.topics.some(
+        (other) =>
+          other.coverage_group_id !== topic.coverage_group_id &&
+          other.evidence.some((id) => Math.abs(id - qualification.evidence) < 2),
+      );
     const scopePadding =
       value.content_type === 'lesson' &&
       sourceWordCount >= 6000 &&
@@ -551,10 +561,10 @@ export function assembleFactCards(
         : 1;
     if (
       qualification.evidence < Math.min(...groupEvidence) - scopePadding ||
-      qualification.evidence > Math.max(...groupEvidence) + scopePadding
+      (qualification.evidence > end + scopePadding && !closingCaveat)
     )
       issues.push(
-        `Qualification for topic ${topic.id} belongs outside its story's cited source range. Attach it to the correct story and fact.`,
+        `Qualification for topic ${topic.id} belongs outside its story's cited source range. Its evidence is S${qualification.evidence}, while that group cites S${Math.min(...groupEvidence)}–S${Math.max(...groupEvidence)}. Attach it to the fact it qualifies. If the underlying claim is missing, add a concise fact with the actual supporting source IDs near S${qualification.evidence}. Never change IDs just to pass the check.`,
       );
     // Captions may misspell names, so only check two-word names already used in
     // another story, and consider nearby context as well as this story's citations.
@@ -703,11 +713,7 @@ export function assembleFactCards(
         .reduce((text, q) => appendQualification(text, q.text), topic.text),
     })),
   };
-  const paragraphs = paragraphCount(
-    value.coverage_groups.length,
-    sourceWordCount,
-    value.content_type === 'lesson' ? value.topics.length : 0,
-  );
+  const paragraphs = layoutParagraphCount(weighted, sourceWordCount);
   let groups = regroup(weighted, paragraphs);
   const wordsByTopic = new Map(weighted.topics.map((topic) => [topic.id, countWords(topic.text)]));
   const imbalance = (layout: typeof groups) => {

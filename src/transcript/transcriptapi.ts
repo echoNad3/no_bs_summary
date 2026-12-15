@@ -97,7 +97,7 @@ export class TranscriptApiProvider implements TranscriptProvider {
       );
     }
     if (response.status === 402) {
-      throw providerFailure('TranscriptAPI: no credits left on this account.', firstFailure);
+      throw providerFailure('TranscriptAPI: no credits left on this account.', firstFailure, 402);
     }
     if (response.status === 404) {
       throw providerFailure('TranscriptAPI: no captions available for this video.', firstFailure);

@@ -52,6 +52,8 @@ export interface VideoMetadata {
 interface BackendStatusBase {
   status: 'ok';
   freeGeneration: FreeGenerationStatus;
+  captionCheckedAt?: { fetchtranscript?: number; supadata?: number };
+  captionCredits?: { fetchtranscript?: number; supadata?: number };
 }
 
 export type BackendStatus = BackendStatusBase &
@@ -59,6 +61,11 @@ export type BackendStatus = BackendStatusBase &
     | { access: 'owner'; dailyGeneration: GenerationUsageStatus }
     | { access: 'free'; dailyGeneration: null }
   );
+
+export function connectionLabel(status: BackendStatus) {
+  if (status.access === 'free') return 'Connected · Free';
+  return `Connected · ${status.dailyGeneration.remaining}/${status.dailyGeneration.limit} daily remaining`;
+}
 
 export class ApiClientError extends Error {
   constructor(
@@ -81,6 +88,7 @@ export interface SummarizeOptions {
   timeoutMs?: number;
   /** Requests fresh model output while retaining the normal cache identity. */
   regenerate?: boolean;
+  transcript?: string;
 }
 
 export const DEFAULT_SUMMARY_REQUEST_TIMEOUT_MS = 70_000;
@@ -91,66 +99,16 @@ export async function fetchVideoMetadata(
   videoId: string,
   options: Pick<SummarizeOptions, 'signal' | 'timeoutMs'> = {},
 ): Promise<VideoMetadata> {
-  const controller = new AbortController();
-  const timeout = globalThis.setTimeout(
-    () => controller.abort('timeout'),
-    options.timeoutMs ?? DEFAULT_METADATA_REQUEST_TIMEOUT_MS,
+  const payload = await requestVideoResult(
+    apiBase,
+    '/api/video-metadata?' + new URLSearchParams({ id: videoId }),
+    { method: 'GET' },
+    { signal: options.signal, timeoutMs: options.timeoutMs ?? DEFAULT_METADATA_REQUEST_TIMEOUT_MS },
+    'title lookup',
   );
-  const cancelFromCaller = () => controller.abort(options.signal?.reason);
-  if (options.signal?.aborted) cancelFromCaller();
-  else options.signal?.addEventListener('abort', cancelFromCaller, { once: true });
-
-  try {
-    let response: Response;
-    try {
-      const normalizedBase = apiBase.replace(/\/+$/u, '');
-      const query = new URLSearchParams({ id: videoId });
-      response = await settleOnAbort(
-        fetch(`${normalizedBase}/api/video-metadata?${query}`, {
-          method: 'GET',
-          signal: controller.signal,
-        }),
-        controller.signal,
-      );
-    } catch {
-      if (options.signal?.aborted) {
-        throw new ApiClientError('Title lookup cancelled.', 'REQUEST_CANCELLED');
-      }
-      if (controller.signal.aborted) {
-        throw new ApiClientError('The title lookup took too long.', 'REQUEST_TIMEOUT');
-      }
-      throw new ApiClientError('The video title is unavailable.', 'BACKEND_UNREACHABLE');
-    }
-
-    let payload: unknown;
-    try {
-      payload = await settleOnAbort(readJson(response), controller.signal);
-    } catch (error) {
-      if (options.signal?.aborted) {
-        throw new ApiClientError('Title lookup cancelled.', 'REQUEST_CANCELLED');
-      }
-      if (controller.signal.aborted) {
-        throw new ApiClientError('The title lookup took too long.', 'REQUEST_TIMEOUT');
-      }
-      throw error;
-    }
-    if (!response.ok) {
-      const error = asObject(asObject(payload)?.error);
-      throw new ApiClientError(
-        typeof error?.message === 'string' ? error.message : 'The video title is unavailable.',
-        typeof error?.code === 'string' ? error.code : 'REQUEST_FAILED',
-        response.status,
-        retryAfterSeconds(response),
-      );
-    }
-    if (!isVideoMetadata(payload)) {
-      throw new ApiClientError('The backend returned an invalid video title.', 'INVALID_RESPONSE');
-    }
-    return payload;
-  } finally {
-    globalThis.clearTimeout(timeout);
-    options.signal?.removeEventListener('abort', cancelFromCaller);
-  }
+  if (!isVideoMetadata(payload))
+    throw new ApiClientError('The backend returned an invalid video title.', 'INVALID_RESPONSE');
+  return payload;
 }
 
 export async function summarizeVideo(
@@ -160,7 +118,7 @@ export async function summarizeVideo(
 ): Promise<SummaryResult> {
   const payload = await requestVideoResult(
     apiBase,
-    '/api/summarize',
+    options.transcript ? '/api/summarize-transcript' : '/api/summarize',
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -168,6 +126,7 @@ export async function summarizeVideo(
       body: JSON.stringify({
         url: input.url,
         language: input.language,
+        ...(options.transcript ? { transcript: options.transcript } : {}),
         ...(options.regenerate ? { regenerate: true } : {}),
       }),
     },
@@ -328,61 +287,11 @@ export async function checkBackend(
   apiBase: string,
   options: Pick<SummarizeOptions, 'password' | 'timeoutMs'> = {},
 ): Promise<BackendStatus> {
-  const headers: Record<string, string> = {};
-  if (options.password) headers['x-app-password'] = options.password;
-  const controller = new AbortController();
-  const timeout = globalThis.setTimeout(
-    () => controller.abort('timeout'),
-    options.timeoutMs ?? DEFAULT_SUMMARY_REQUEST_TIMEOUT_MS,
-  );
-
-  try {
-    let response: Response;
-    try {
-      const normalizedBase = apiBase.replace(/\/+$/u, '');
-      response = await settleOnAbort(
-        fetch(`${normalizedBase}/api/status`, {
-          method: 'GET',
-          headers,
-          signal: controller.signal,
-        }),
-        controller.signal,
-      );
-    } catch {
-      if (controller.signal.aborted) {
-        throw new ApiClientError('The connection test took too long.', 'REQUEST_TIMEOUT');
-      }
-      throw new ApiClientError(
-        'The summary service is not reachable. Check your connection and try again.',
-        'BACKEND_UNREACHABLE',
-      );
-    }
-
-    let payload: unknown;
-    try {
-      payload = await settleOnAbort(readJson(response), controller.signal);
-    } catch (error) {
-      if (controller.signal.aborted) {
-        throw new ApiClientError('The connection test took too long.', 'REQUEST_TIMEOUT');
-      }
-      throw error;
-    }
-    if (!response.ok) {
-      const error = asObject(asObject(payload)?.error);
-      throw new ApiClientError(
-        typeof error?.message === 'string' ? error.message : `Request failed (${response.status}).`,
-        typeof error?.code === 'string' ? error.code : 'REQUEST_FAILED',
-        response.status,
-        retryAfterSeconds(response),
-      );
-    }
-    if (!isBackendStatus(payload)) {
-      throw new ApiClientError('The backend returned an invalid status.', 'INVALID_RESPONSE');
-    }
-    return payload;
-  } finally {
-    globalThis.clearTimeout(timeout);
+  const payload = await requestVideoResult(apiBase, '/api/status', { method: 'GET' }, options);
+  if (!isBackendStatus(payload)) {
+    throw new ApiClientError('The backend returned an invalid status.', 'INVALID_RESPONSE');
   }
+  return payload;
 }
 
 async function readJson(response: Response): Promise<unknown> {

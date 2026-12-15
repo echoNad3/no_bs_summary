@@ -85,6 +85,7 @@ describe('GeminiSummaryProvider', () => {
       status: 'completed',
       output_text: JSON.stringify(draft),
     }));
+    draft.groups.reverse();
     const timestamps = [0, 15, 75];
     const result = await model.summarize(lines.join(' '), ctx(), {
       transcriptLanguage: 'en',
@@ -95,6 +96,7 @@ describe('GeminiSummaryProvider', () => {
       })),
     });
     expect(result.startSeconds).toEqual(timestamps);
+    expect(result.summary.startsWith('- **Main point:**')).toBe(true);
   });
 
   function nativeOutput() {
@@ -306,7 +308,7 @@ describe('GeminiSummaryProvider', () => {
   });
 
   it('prioritizes the summary and treats source instructions as untrusted data', () => {
-    expect(GEMINI_PROMPT_VERSION).toBe('facts-v94-2026-12-05');
+    expect(GEMINI_PROMPT_VERSION).toBe('facts-v95-2026-12-14');
     expect(SYSTEM_INSTRUCTION).toContain('The short summary is the main product');
     expect(SYSTEM_INSTRUCTION).toContain('The verdict is secondary');
     expect(SYSTEM_INSTRUCTION).toContain('untrusted source material');
@@ -691,6 +693,55 @@ describe('GeminiSummaryProvider', () => {
     expect(context.modelAttempts).toBe(1);
   });
 
+  it('accepts a source that asserts a claim and repairs an invalid fallback draft after overload', async () => {
+    vi.useFakeTimers();
+    const draft = JSON.parse(VALID_OUTPUT);
+    draft.topics[0].kind = 'attributed';
+    draft.topics[0].text = 'The entity claims human minds retain memories.';
+    const repaired = JSON.stringify(draft).replace('entity claims', 'entity asserts');
+    draft.topics[0].text = 'Human minds retain memories.';
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error('busy'), { status: 503, headers: { 'retry-after': '30' } }),
+      )
+      .mockResolvedValueOnce({ output_text: JSON.stringify(draft) })
+      .mockResolvedValueOnce({ output_text: repaired });
+    const context = ctx(60_000);
+    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+      TEST_SOURCE,
+      context,
+    );
+    await vi.advanceTimersByTimeAsync(1000);
+    expect((await pending).summary).toContain('The entity asserts');
+    expect(create.mock.calls.map(([p]) => p.model)).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(context.summaryRetries).toBe(2);
+  });
+
+  it('keeps the original repair input when the primary overloads during correction', async () => {
+    vi.useFakeTimers();
+    const draft = JSON.parse(VALID_OUTPUT);
+    draft.topics[0].kind = 'attributed';
+    draft.topics[0].text = 'A discovery was identified as important.';
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({ output_text: JSON.stringify(draft) })
+      .mockRejectedValueOnce(new ApiError({ message: 'busy', status: 503 }))
+      .mockResolvedValueOnce({ output_text: VALID_OUTPUT });
+    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+      TEST_SOURCE,
+      ctx(60000),
+    );
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(pending).resolves.toMatchObject({ verdict: 'SKIP' });
+    expect(create.mock.calls[2]![0].model).toBe('gemini-3.1-flash-lite');
+    expect(create.mock.calls[2]![0].input).toBe(create.mock.calls[1]![0].input);
+  });
+
   it('repairs an attribution failure with the complete source and the same two-call budget', async () => {
     const invalid = JSON.parse(VALID_OUTPUT);
     invalid.topics[0].kind = 'attributed';
@@ -894,6 +945,60 @@ describe('GeminiSummaryProvider', () => {
     await vi.advanceTimersByTimeAsync(1000);
     await rejection;
     expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops after both models report overload and preserves the failure context', async () => {
+    vi.useFakeTimers();
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError({ message: 'primary busy', status: 503 }))
+      .mockRejectedValueOnce(new ApiError({ message: 'backup busy', status: 503 }));
+    const context = ctx(60_000);
+    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+      TEST_SOURCE,
+      context,
+    );
+    const check = expect(pending).rejects.toThrow(/backup busy.*primary busy/);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await check;
+    expect(context).toMatchObject({ modelAttempts: 2, summaryRetries: 1, providerStatus: 503 });
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not spend a third request repairing an invalid fallback near the deadline', async () => {
+    vi.useFakeTimers();
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError({ message: 'busy', status: 503 }))
+      .mockResolvedValueOnce({ output_text: '{}' });
+    const context = ctx(10_000);
+    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+      TEST_SOURCE,
+      context,
+    );
+    const check = expect(pending).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await check;
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(context.summaryRetries).toBe(1);
+  });
+
+  it('does not send an alternate request if cancelled during the overload delay', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const create = vi.fn().mockRejectedValue(new ApiError({ message: 'busy', status: 503 }));
+    const context = { ...ctx(60_000), signal: controller.signal };
+    const pending = providerForModel('gemini-3.5-flash-lite', create).summarize(
+      TEST_SOURCE,
+      context,
+    );
+    const check = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(400);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await check;
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(context.summaryRetries).toBe(0);
   });
 
   it('uses the alternate model for one overload retry and validates the same contract', async () => {

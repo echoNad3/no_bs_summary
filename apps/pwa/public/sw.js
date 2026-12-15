@@ -1,4 +1,4 @@
-const CACHE = 'nbs-shell-v23';
+const CACHE = 'nbs-shell-v26';
 const CORE = [
   '/manifest.webmanifest',
   '/icons/icon-192.png',
@@ -39,8 +39,11 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      fetch(url.pathname === '/share' ? '/' : request)
         .then((response) => {
+          if (response.status >= 500 && (url.pathname === '/' || url.pathname === '/share')) {
+            return caches.match('/').then((cached) => cached ?? response);
+          }
           if (response.ok && url.pathname === '/') {
             const copy = response.clone();
             event.waitUntil(caches.open(CACHE).then((cache) => cache.put('/', copy)));

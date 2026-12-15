@@ -25,7 +25,8 @@ const worker = new Miniflare(
     bindings: {
       APP_PASSWORD: 'test-owner-password',
       GEMINI_API_KEY: 'test-gemini-key',
-      TRANSCRIPTAPI_API_KEY: 'test-transcript-key',
+      FETCHTRANSCRIPT_API_KEY: 'test-owner-captions',
+      SUPADATA_API_KEY: 'test-guest-captions',
     },
     durableObjects: {
       GENERATION_QUOTA: { className: 'GenerationQuota', useSQLite: true },
@@ -38,18 +39,36 @@ const worker = new Miniflare(
     },
     outboundService: async (request) => {
       const url = new URL(request.url);
-      if (url.hostname === 'transcriptapi.com') {
-        transcriptCalls += 1;
-        if (url.searchParams.get('video_url') === 'dQw4w9WgXcQ')
-          return Response.json({}, { status: 404 });
+      if (url.hostname === 'api.fetchtranscript.com') {
+        assert.equal(request.headers.get('authorization'), 'Bearer test-owner-captions');
+        assert.equal(url.pathname, '/v1/transcripts/abcdefghijk');
+        return Response.json({}, { status: 402 });
+      }
+      if (url.hostname === 'api.supadata.ai') {
+        assert.equal(request.headers.get('x-api-key'), 'test-guest-captions');
+        if (url.pathname === '/v1/me') return Response.json({ maxCredits: 100, usedCredits: 7 });
+        assert.equal(url.pathname, '/v1/transcript');
+        assert.equal(url.searchParams.get('mode'), 'native');
+        const id = url.searchParams.get('url')?.split('/').pop();
+        if (id === 'abcdefghijk')
+          return Response.json({
+            lang: 'en',
+            content: [{ text: 'Owner backup', offset: 0, duration: 2000 }],
+          });
+        transcriptCalls++;
+        if (id === 'dQw4w9WgXcQ') return Response.json({}, { status: 404 });
+        if (id === 'GkWPIssvVis')
+          return Response.json(
+            { error: 'limit-exceeded', details: 'Plan usage limit was exceeded.' },
+            { status: 429 },
+          );
         return Response.json({
-          video_id: url.searchParams.get('video_url'),
-          language: 'en',
-          transcript: [
+          lang: 'en',
+          content: [
             {
               text: 'A team discovered a water leak in the town library. The librarian closed the reading room while crews repaired the pipe. The reading room reopened on Monday after a successful inspection.',
-              start: 0,
-              duration: 12,
+              offset: 0,
+              duration: 12000,
             },
           ],
         });
@@ -79,7 +98,7 @@ try {
   assert.equal(healthResponse.status, 200);
   const health = await healthResponse.json();
   assert.equal(health.status, 'ok');
-  assert.equal(health.provider, 'transcriptapi');
+  assert.equal(health.provider, 'fetchtranscript');
   assert.equal(typeof health.promptVersion, 'string');
 
   const freeResponse = await dispatch('/api/status');
@@ -95,6 +114,8 @@ try {
   assert.equal(ownerResponse.status, 200);
   const owner = await ownerResponse.json();
   assert.equal(owner.access, 'owner');
+  assert.equal(owner.captionCredits.supadata, 93);
+  assert.equal(free.captionCredits, undefined);
   assertCounter(owner.dailyGeneration, { used: 0, limit: 100, remaining: 100 });
 
   const pageResponse = await dispatch('/');
@@ -178,6 +199,57 @@ try {
   assertCounter(afterOwner.dailyGeneration, { used: 2, limit: 100, remaining: 98 });
   assert.equal(modelCalls, 1);
 
+  const ownerHeaders = { 'x-app-password': 'test-owner-password' };
+  const backup = await dispatch('/api/transcript?id=abcdefghijk', { headers: ownerHeaders });
+  assert.equal((await backup.json()).text, 'Owner backup');
+  await poll(
+    async () =>
+      (await (await dispatch('/api/status', { headers: ownerHeaders })).json()).captionCredits
+        .fetchtranscript === 0,
+  );
+
+  const exhaustedHeaders = { ...jobHeaders, 'x-summary-job': crypto.randomUUID() };
+  const exhaustedStart = await dispatch(jobPath, {
+    ...post,
+    headers: { ...post.headers, ...exhaustedHeaders },
+    body: JSON.stringify({ url: 'https://youtu.be/GkWPIssvVis' }),
+  });
+  assert.equal(exhaustedStart.status, 202);
+  await poll(async () => {
+    const response = await dispatch(jobPath, { headers: exhaustedHeaders });
+    if (response.status === 202) return false;
+    await assertCaptionCreditsError(response);
+    return true;
+  });
+  const kv = await worker.getKVNamespace('SUMMARIES');
+  await poll(async () => (await kv.get('caption-balance:v2:supadata', 'json'))?.remaining === 0);
+  await assertCaptionCreditsError(await dispatch('/api/transcript?id=GkWPIssvVis'));
+  const afterExhaustion = await (await dispatch('/api/status')).json();
+  assertCounter(afterExhaustion.freeGeneration.user, { used: 1, limit: 5, remaining: 4 });
+  assertCounter(afterExhaustion.freeGeneration.shared, { used: 4, limit: 50, remaining: 46 });
+  assert.equal(transcriptCalls, 3);
+  assert.equal(modelCalls, 1);
+
+  const paste = (transcript) =>
+    dispatch('/api/summarize-transcript', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://youtu.be/Gb9H4eozG7M', transcript }),
+    });
+  assert.equal((await paste('0:00')).status, 400);
+  const before = await kv.list();
+  const manual = await paste(
+    '0:00\nA team discovered a water leak in the town library. The librarian closed the reading room while crews repaired the pipe. The reading room reopened on Monday after a successful inspection.',
+  );
+  assert.equal(manual.status, 200);
+  assert.equal(modelCalls, 2);
+  assert.equal(transcriptCalls, 3);
+  assert.deepEqual((await kv.list()).keys, before.keys);
+  assert.equal((await dispatch('/api/summarize', post)).status, 200);
+  assert.equal(modelCalls, 2);
+  const afterPaste = await (await dispatch('/api/status')).json();
+  assertCounter(afterPaste.freeGeneration.user, { used: 2, limit: 5, remaining: 3 });
+
   console.log(
     'Worker runtime smoke: progress, timestamp mapping, reconnect, and one-time allowance refunds passed.',
   );
@@ -192,6 +264,13 @@ async function poll(check) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error('Timed out waiting for the durable summary job.');
+}
+
+async function assertCaptionCreditsError(response) {
+  assert.equal(response.status, 503);
+  const { error } = await response.json();
+  assert.equal(error.code, 'CAPTION_SERVICE_CREDITS_EXHAUSTED');
+  assert.match(error.message, /caption service is out of credits/u);
 }
 
 function facts() {

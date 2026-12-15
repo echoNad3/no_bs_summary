@@ -27,6 +27,10 @@ describe('native Android app', () => {
     expect(activity).toContain('Intent.EXTRA_SUBJECT');
     expect(activity).toContain('no-bs-summary.echonad3.workers.dev/share');
     expect(activity).toContain('appendQueryParameter("text"');
+    expect(activity).toContain('shareUrl(share.build().getEncodedQuery())');
+    expect(activity).toContain('.encodedFragment(encodedShare)');
+    expect(activity).toContain('shareUrl(Uri.parse(pendingShare).getEncodedFragment())');
+    expect(activity).toContain('SystemClock.elapsedRealtime() < splashDeadline');
     expect(activity).toContain('getWebView().loadUrl(targetUrl)');
   });
 

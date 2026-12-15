@@ -1,9 +1,11 @@
-import { App as CapacitorApp } from '@capacitor/app';
-import { Capacitor } from '@capacitor/core';
+import { captionDraft, showBalances, MAX_PASTE, offerPaste } from '../../shared/captions.js';
+import type { AppPlugin } from '@capacitor/app';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import {
   ApiClientError,
   CURRENT_SUMMARY_OUTPUT_VERSION,
   checkBackend,
+  connectionLabel,
 } from '../../shared/api-client.js';
 import type { StoredSummaryResult, SummarizeInput } from '../../shared/api-client.js';
 import {
@@ -34,6 +36,8 @@ import {
 } from '../../shared/summary-job.js';
 import './styles.css';
 
+// The browser never calls the native plugin. Leave its web shim out of the offline bundle.
+const CapacitorApp = registerPlugin<AppPlugin>('App');
 const PASSWORD_STORAGE_KEY = 'nbs-app-password';
 const LAST_SUMMARY_STORAGE_KEY = 'nbs-last-summary';
 const TEXT_SIZE_STORAGE_KEY = 'nbs-text-size';
@@ -62,6 +66,22 @@ const settingsDialog = requiredElement<HTMLDialogElement>('settings-dialog');
 const settingsButton = requiredElement<HTMLButtonElement>('settings-button');
 const closeSettingsButton = requiredElement<HTMLButtonElement>('close-settings');
 const saveSettingsButton = requiredElement<HTMLButtonElement>('save-settings');
+const pastePanel = requiredElement<HTMLDetailsElement>('paste-panel');
+const pasted = requiredElement<HTMLTextAreaElement>('pasted-captions');
+const syncDraft = captionDraft(pasted, urlInput);
+const copyButton = requiredElement<HTMLButtonElement>('copy-transcript');
+let copying = false;
+function needsPaste() {
+  return (
+    lastFailure instanceof ApiClientError &&
+    ['CAPTION_SERVICE_CREDITS_EXHAUSTED', 'PASTE_REQUIRED'].includes(lastFailure.code) &&
+    !pasted.value.trim()
+  );
+}
+function onCopying(active: boolean) {
+  copying = active;
+  setBusy(!!activeRequest, activeRequestKind === 'regenerate');
+}
 const submitButton = requiredElement<HTMLButtonElement>('submit');
 const regenerateButton = requiredElement<HTMLButtonElement>('regenerate');
 const regenerateLabel = requiredElement<HTMLSpanElement>('regenerate-label');
@@ -103,7 +123,7 @@ let updaterPollTimer: number | undefined;
 let progressAnimationTimer: number | undefined;
 let downloadReadyTimer: number | undefined;
 let downloadStarted = false;
-let updaterUnsupported = false;
+let updaterSession = 0;
 let lastVersionCheckAt = 0;
 let serviceWorkerRegistration: ServiceWorkerRegistration | undefined;
 let lastServiceWorkerCheckAt = 0;
@@ -117,10 +137,12 @@ const savedTextSize = loadTextSize();
 textSizeInput.value = savedTextSize;
 applyTextSize(savedTextSize);
 
-const shared = readSharedValues(window.location.search);
+const shared = readSharedValues(
+  location.pathname === '/share' && location.hash ? location.hash.slice(1) : location.search,
+);
 if (shared.url) urlInput.value = shared.url;
 if (shared.title) titleInput.value = cleanSharedTitle(shared.title);
-if (shared.wasShared && window.location.search) {
+if (shared.wasShared) {
   window.history.replaceState(null, '', window.location.pathname);
 }
 if (!shared.wasShared) restoreLastSummary();
@@ -142,13 +164,19 @@ updateVideoPreview();
 updateAndroidUpdateUi();
 void hideLaunchScreen();
 
+pasted.addEventListener('input', () => {
+  handleSummaryInputChanged();
+  setBusy(false);
+});
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   void submitSummary();
 });
 
 urlInput.addEventListener('input', () => {
+  if (syncDraft(urlInput.value)) pastePanel.open = false;
   handleSummaryInputChanged();
+  setBusy(false);
   const videoId = videoIdFrom(urlInput.value);
   if (videoId !== titleVideoId) {
     titleInput.value = '';
@@ -163,10 +191,20 @@ titleInput.addEventListener('input', () => {
 });
 
 urlInput.addEventListener('paste', (event) => useYouTubeUrlFromPaste(event, urlInput));
+passwordInput.addEventListener('input', () => {
+  showBalances();
+  connectionStatus.textContent = '';
+  if (needsPaste()) {
+    lastFailure = undefined;
+    errorActions.hidden = true;
+    setStatus('');
+    setBusy(false);
+  }
+});
 togglePasswordButton.addEventListener('click', togglePasswordVisibility);
 cancelButton.addEventListener('click', cancelFromButton);
 regenerateButton.addEventListener('click', () => void submitSummary(true));
-bindCopyTranscript('', urlInput, passwordInput);
+bindCopyTranscript('', urlInput, passwordInput, onCopying, openSettings);
 retryButton.addEventListener('click', () => {
   if (pendingSummaryJob) void runPendingSummary(pendingSummaryJob);
   else void submitSummary(lastAttemptWasRegeneration);
@@ -203,6 +241,7 @@ window.addEventListener('focus', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && settingsDialog.open) {
+    if (appUpdateState.status === 'installing') startUpdaterPolling();
     void refreshAndroidUpdateInfo();
   }
 });
@@ -210,7 +249,24 @@ updateConnectivity();
 if (pendingSummaryJob) void runPendingSummary(pendingSummaryJob);
 
 async function submitSummary(regenerate = false): Promise<void> {
-  if (activeRequest || (!regenerate && !form.reportValidity())) return;
+  if (
+    activeRequest ||
+    copying ||
+    pasted.value.length > MAX_PASTE ||
+    (!regenerate && !form.reportValidity())
+  )
+    return;
+  if (needsPaste()) {
+    pastePanel.open = true;
+    pasted.focus();
+    return;
+  }
+  if (pasted.value.trim() && pasted.value.trim().length < 30) {
+    pastePanel.open = true;
+    pasted.focus();
+    setStatus('Paste at least 30 characters of captions.', 'error');
+    return;
+  }
   const previous = regenerate ? renderedSummary : undefined;
   if (regenerate && !previous) return;
   if (!navigator.onLine) {
@@ -229,14 +285,14 @@ async function submitSummary(regenerate = false): Promise<void> {
     existing.regenerate === regenerate &&
     videoIdFrom(existing.input.url) === videoIdFrom(input.url)
       ? existing
-      : startSummaryJob(input, regenerate);
+      : startSummaryJob(input, regenerate, undefined, pasted.value.trim());
   await runPendingSummary(job);
 }
 
 async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
-  if (activeRequest || !navigator.onLine) return;
+  if (activeRequest || copying || !navigator.onLine) return;
   const { input, regenerate } = job;
-  pendingSummaryJob = job;
+  pendingSummaryJob = job.pasted ? undefined : job;
   if (regenerate && videoIdFrom(renderedSummary?.url ?? '') !== videoIdFrom(input.url))
     clearResult();
   const expectedVideoId = videoIdFrom(input.url);
@@ -266,7 +322,7 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
     if (settingsDialog.open) settingsDialog.close();
     const resolvedTitle = videoIdFrom(input.url) === response.videoId ? input.title?.trim() : '';
     renderResult(response, { ...input, title: resolvedTitle || input.title });
-    saveLastSummary(renderedSummary);
+    if (!pasted.value.trim()) saveLastSummary(renderedSummary);
     clearPendingSummary();
     setStatus(regenerate ? 'Fresh summary ready.' : 'Summary ready.', 'success');
     void refreshBackendStatus();
@@ -274,13 +330,15 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
     if (activeRequest !== controller) return;
     if (error instanceof ApiClientError && error.code === 'REQUEST_CANCELLED') return;
     if (!canResumeSummaryJob(error)) clearPendingSummary();
+    const code = error instanceof ApiClientError ? error.code : '';
+    retryButton.hidden = offerPaste(code);
     lastFailure = error instanceof Error ? error : new Error('Unknown client error');
     setStatus(
       error instanceof ApiClientError ? error.message : 'Something went wrong. Try again.',
       'error',
     );
     errorActions.hidden = false;
-    if (error instanceof ApiClientError && error.code.startsWith('FREE_')) {
+    if (code.startsWith('FREE_') || code === 'INVALID_PASSWORD') {
       openSettings();
       passwordInput.focus();
     }
@@ -322,6 +380,10 @@ function cancelFromButton(): void {
   if (!activeRequest) return;
   const wasRegenerating = activeRequestKind === 'regenerate';
   cancelActiveRequest(true);
+  if (pasted.value.trim()) {
+    setStatus('Stopped waiting. Submit again to retry.');
+    return;
+  }
   setStatus(wasRegenerating ? 'Tap Regenerate to resume.' : 'Tap Cut the BS to resume.');
 }
 
@@ -395,18 +457,22 @@ async function refreshBackendStatus(): Promise<void> {
   const password = passwordInput.value.trim();
   testConnectionButton.disabled = true;
   connectionStatus.dataset.state = '';
+  showBalances();
   connectionStatus.textContent = 'Checking…';
   try {
     const backend = await checkBackend('', { password, timeoutMs: 8_000 });
+    if (password !== passwordInput.value.trim()) return;
+    showBalances(backend);
     const free = backend.freeGeneration;
     freeUserUsage.textContent = `${free.user.remaining}/${free.user.limit} left`;
     freeSharedUsage.textContent = `${free.shared.remaining}/${free.shared.limit} left`;
-    connectionStatus.textContent =
-      backend.access === 'free'
-        ? 'Connected · Free'
-        : `Connected · ${backend.dailyGeneration.remaining}/${backend.dailyGeneration.limit} daily remaining`;
-    connectionStatus.dataset.state = 'success';
+    const wrong = password && backend.access === 'free';
+    connectionStatus.textContent = wrong
+      ? 'Incorrect owner password. Clear it for guest access.'
+      : connectionLabel(backend);
+    connectionStatus.dataset.state = wrong ? 'error' : 'success';
   } catch (error) {
+    if (password !== passwordInput.value.trim()) return;
     freeUserUsage.textContent = freeSharedUsage.textContent = 'Unavailable';
     connectionStatus.textContent =
       error instanceof ApiClientError ? error.message : 'Connection failed.';
@@ -506,7 +572,7 @@ function applyResolvedVideoTitle(title: string, videoId: string): void {
   previewTitle.textContent = title;
   if (renderedSummary?.response.videoId === videoId) {
     renderedSummary.title = title;
-    saveLastSummary(renderedSummary);
+    if (!pasted.value.trim()) saveLastSummary(renderedSummary);
   }
 }
 
@@ -536,28 +602,38 @@ async function refreshAndroidUpdateInfo(force = false): Promise<void> {
   updateAndroidUpdateUi();
 }
 
-async function pollNativeUpdater(): Promise<void> {
-  if (!Capacitor.isNativePlatform() || !settingsDialog.open || updaterUnsupported) return;
+async function pollNativeUpdater(session: number, download = false): Promise<void> {
+  if (session !== updaterSession || !settingsDialog.open) return;
+  let state: AppUpdateUiState;
   try {
-    applyAppUpdateState(await AppUpdater.getStatus());
+    state = await (download
+      ? AppUpdater.download({ url: APK_DOWNLOAD_URL })
+      : AppUpdater.getStatus());
   } catch {
-    updaterUnsupported = true;
-    appUpdateState = { status: 'unsupported', progress: 0 };
+    state = download
+      ? { status: 'failed', progress: 0, detail: 'Could not start the download.' }
+      : { status: 'unsupported', progress: 0 };
   }
+  if (session !== updaterSession || !settingsDialog.open) return;
+  applyAppUpdateState(state);
   updateAndroidUpdateUi();
+  if (state.status === 'downloading') {
+    updaterPollTimer = window.setTimeout(() => void pollNativeUpdater(session), 350);
+  }
 }
 
 function startUpdaterPolling(): void {
   stopUpdaterPolling();
-  if (!Capacitor.isNativePlatform()) return;
-  updaterUnsupported = false;
-  void pollNativeUpdater();
-  updaterPollTimer = window.setInterval(() => void pollNativeUpdater(), 150);
+  if (Capacitor.isNativePlatform()) void pollNativeUpdater(updaterSession);
 }
 
 function stopUpdaterPolling(): void {
-  if (updaterPollTimer !== undefined) window.clearInterval(updaterPollTimer);
-  updaterPollTimer = undefined;
+  updaterSession++;
+  window.clearTimeout(updaterPollTimer);
+  window.clearTimeout(downloadReadyTimer);
+  window.clearInterval(progressAnimationTimer);
+  downloadReadyTimer = undefined;
+  downloadStarted = false;
 }
 
 function applyAppUpdateState(state: AppUpdateUiState): void {
@@ -607,6 +683,7 @@ async function handleAppUpdateAction(): Promise<void> {
     return;
   }
 
+  stopUpdaterPolling();
   appUpdateAction.disabled = true;
   const installable = isDownloadedBuildInstallable(
     appUpdateState,
@@ -614,37 +691,29 @@ async function handleAppUpdateAction(): Promise<void> {
     installedBuild,
   );
   if (installable) {
-    await installAppUpdate();
+    await installAppUpdate(updaterSession);
     return;
   }
-  await startAppUpdate();
-}
-
-async function startAppUpdate(): Promise<void> {
-  if (downloadReadyTimer !== undefined) window.clearTimeout(downloadReadyTimer);
-  downloadReadyTimer = undefined;
   downloadStarted = true;
   displayedDownloadProgress = 0;
   appUpdateState = { status: 'downloading', progress: 0 };
   updateAndroidUpdateUi();
-  try {
-    applyAppUpdateState(await AppUpdater.download({ url: APK_DOWNLOAD_URL }));
-  } catch {
-    appUpdateState = { status: 'failed', progress: 0, detail: 'Could not start the download.' };
-  }
-  updateAndroidUpdateUi();
+  await pollNativeUpdater(updaterSession, true);
 }
 
-async function installAppUpdate(): Promise<void> {
+async function installAppUpdate(session: number): Promise<void> {
+  let state: AppUpdateUiState;
   try {
-    appUpdateState = await AppUpdater.install();
+    state = await AppUpdater.install();
   } catch {
-    appUpdateState = {
+    state = {
       status: 'failed',
       progress: 100,
       detail: 'Could not open the installer.',
     };
   }
+  if (session !== updaterSession) return;
+  appUpdateState = state;
   updateAndroidUpdateUi();
 }
 
@@ -729,8 +798,7 @@ function updateAndroidUpdateUi(): void {
 
 function updateConnectivity(): void {
   const online = navigator.onLine;
-  submitButton.disabled = Boolean(activeRequest) || !online;
-  regenerateButton.disabled = Boolean(activeRequest) || !online;
+  setBusy(!!activeRequest, activeRequestKind === 'regenerate');
   if (!online) {
     cancelActiveRequest(true);
     setStatus(
@@ -746,9 +814,20 @@ function updateConnectivity(): void {
 }
 
 function setBusy(busy: boolean, regenerating = false): void {
-  submitButton.disabled = busy || !navigator.onLine;
-  submitButton.textContent = busy && !regenerating ? 'Working…' : 'Cut the BS';
-  regenerateButton.disabled = busy || !navigator.onLine;
+  copyButton.disabled = busy || copying || needsPaste();
+  copyButton.textContent = pasted.value.trim() ? 'Copy pasted text' : 'Copy transcript';
+  retryButton.disabled = copying;
+  submitButton.disabled = busy || copying || pasted.value.length > MAX_PASTE || !navigator.onLine;
+  pasted.disabled = busy;
+  submitButton.textContent =
+    busy && !regenerating
+      ? 'Working…'
+      : needsPaste()
+        ? 'Paste transcript'
+        : pasted.value.trim()
+          ? 'Summarize pasted text'
+          : 'Cut the BS';
+  regenerateButton.disabled = busy || copying || needsPaste() || !navigator.onLine;
   regenerateLabel.textContent = busy && regenerating ? 'Regenerating…' : 'Regenerate';
   cancelButton.hidden = !busy;
   form.setAttribute('aria-busy', String(busy));
@@ -815,7 +894,7 @@ async function registerServiceWorker(): Promise<void> {
 }
 
 function reloadWebAppWhenSafe(): void {
-  if (!pendingWebReload || activeRequest) return;
+  if (!pendingWebReload || activeRequest || copying || pasted.value.trim()) return;
   pendingWebReload = false;
   try {
     sessionStorage.setItem(

@@ -305,11 +305,7 @@ export function assembleCoverage(
     fail(
       `Topics ${attributionIssues.join(', ')} require explicit source attribution at their beginning, e.g. a named speaker alleges/denies/argues or cited research suggests. Correct ALL listed topics in this pass. Do not add generic reporting prefixes to ordinary events.`,
     );
-  const expected = paragraphCount(
-    coverageGroups.size,
-    countWords(source),
-    value.content_type === 'lesson' ? value.topics.length : 0,
-  );
+  const expected = layoutParagraphCount(value, countWords(source));
   const assignments = value.groups.flatMap((group) => group.topic_ids);
   if (
     assignments.length !== topics.size ||
@@ -339,6 +335,11 @@ export function assembleCoverage(
     if (positions.at(-1)! - positions[0]! + 1 !== positions.length)
       fail(`Coverage group ${group.id} must occupy adjacent paragraphs.`);
   }
+  // Keep each heading, paragraph and jump target together when the model
+  // inventories a later theme before an earlier one.
+  const firstOffset = (group: (typeof groups)[number]) =>
+    Math.min(...group.topic_ids.map((id) => topicOffsets.get(id)!));
+  if (includeOffsets) groups.sort((a, b) => firstOffset(a) - firstOffset(b));
   return {
     verdict: value.verdict,
     reason: value.reason,
@@ -348,9 +349,7 @@ export function assembleCoverage(
     })),
     ...(includeOffsets
       ? {
-          pointOffsets: groups.map((group) =>
-            Math.min(...group.topic_ids.map((id) => topicOffsets.get(id)!)),
-          ),
+          pointOffsets: groups.map(firstOffset),
         }
       : {}),
   };
@@ -491,7 +490,13 @@ export function regroup(
     );
     const cleanLabel = (label: string) => label.replace(/[:*#•]/gu, '').trim();
     const [first, second] = [...new Set(selected.map((unit) => cleanLabel(unit.label)))];
-    const joined = second ? `${first} and ${second}` : first;
+    // Prefer a single concrete heading over joining unrelated or overlapping titles.
+    const joined =
+      second &&
+      countWords(first!) + countWords(second) <= 4 &&
+      !/\band\b/iu.test(first + ' ' + second)
+        ? `${first} and ${second}`
+        : first;
     // Keep a whole second label only when it fits. A chopped name makes a
     // worse heading than the first story's title alone.
     const fitsLabel = (label: string) =>
@@ -516,7 +521,7 @@ export function regroup(
         ? storyList
         : mixedLabels.length > 2 && fitsLabel(leadingStories)
           ? leadingStories
-          : 'More news';
+          : (mixedLabels[0] ?? 'More news');
     const proposed =
       storyLabels.size > 1
         ? mixedHeading
@@ -534,6 +539,27 @@ export function regroup(
     end = start;
   }
   return groups;
+}
+// A long single narrative can still need room for evidence and caveats.
+// Reflow whole cards only, with the same per-paragraph ceiling as a lesson.
+export function layoutParagraphCount(
+  value: {
+    content_type: string;
+    coverage_groups: readonly unknown[];
+    topics: readonly { text: string }[];
+  },
+  sourceWords: number,
+) {
+  const count = value.topics.length;
+  const normal = paragraphCount(
+    value.coverage_groups.length,
+    sourceWords,
+    value.content_type === 'lesson' ? count : 0,
+  );
+  if (normal === 5 || count < 6 || sourceWords < 2000) return normal;
+  const words = value.topics.reduce((total, t) => total + countWords(t.text), 0);
+  if (words > 220 && sourceWords >= 6000 && count >= 8) return 5;
+  return words > 165 && (sourceWords >= 3000 || count >= 9) ? Math.max(normal, 4) : normal;
 }
 export function paragraphCount(
   independentGroups: number,
@@ -553,13 +579,15 @@ export function paragraphCount(
 function hasLeadingAttribution(text: string): boolean {
   // Check attribution actually displayed in prose, not a second declaration that can disagree.
   const match =
-    /^((?:[\p{L}\p{N}][\p{L}\p{N}'’.,&-]*\s+){1,10})(?:alleges|alleged|claims|claimed|denies|denied|argues|argued|reports|reported|says|said|warns|warned|explains|explained|outlines|outlined|outline|cites|cited|cite|suggests|suggested|states|stated|cautions|cautioned|recommends|recommended|notes|noted|describes|described|proposes|proposed|compares|compared|finds|found|shows|showed|show|suggest|report|argue|accuses|accused|announced|posted|wrote|requested|asked|countered|disputed|criticized|dismissed|responded|insisted|details|detailed|debates|debated|announces|points out|pointed out|point out|note|claim|describe|explain|recommend|warn|demonstrate|demonstrates|demonstrated|identify|identified|review|reviews|reviewed|indicate|indicates|indicated|conclude|concludes|concluded|documents|documented|developed|studied|speculates|speculated|attributes|attributed|interprets|interpreted|believes|believed)(?=\s)/iu.exec(
+    /^((?:[\p{L}\p{N}][\p{L}\p{N}'’.,&-]*\s+){1,10})(?:asserts?|asserted|defines?|defined|emphasi[sz]es?|emphasi[sz]ed|instructs?|instructed|guides?|guided|introduces?|introduced|teaches|teach|taught|hypothesi[sz]es?|hypothesi[sz]ed|theori[sz]es?|theori[sz]ed|alleges|alleged|claims|claimed|denies|denied|argues|argued|reports|reported|says|said|warns|warned|explains|explained|outlines|outlined|outline|cites|cited|cite|suggests|suggested|states|stated|cautions|cautioned|recommends|recommended|notes|noted|describes|described|proposes|proposed|compares|compared|finds|found|shows|showed|show|suggest|report|argue|accuses|accused|announced|posted|wrote|requested|asked|countered|disputed|criticized|dismissed|responded|insisted|details|detailed|debates|debated|announces|points out|pointed out|point out|note|claim|describe|explain|recommend|warn|demonstrate|demonstrates|demonstrated|identify|identified|review|reviews|reviewed|indicate|indicates|indicated|conclude|concludes|concluded|documents|documented|developed|studied|speculates|speculated|attributes|attributed|interprets|interpreted|believes|believed)(?=\s)/iu.exec(
       text.trim(),
     );
   return Boolean(
     match &&
     !/^(?:a|an|the|this|these|those)$/iu.test(match[1]!.trim()) &&
-    !/\b(?:on|of|about|with|amid|his|her|their|to)$/iu.test(match[1]!.trim()),
+    !/\b(?:is|are|was|were|be|been|being|on|of|about|with|amid|his|her|their|to)$/iu.test(
+      match[1]!.trim(),
+    ),
   );
 }
 

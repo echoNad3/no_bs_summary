@@ -50,6 +50,7 @@ export interface TranscriptStore {
 }
 
 const MEMORY_STORE_MAX_ENTRIES = 16;
+const CAPTION_REUSE_MS = 10 * 60 * 1000;
 
 /**
  * Ephemeral per-isolate store for the Worker. Full transcripts must never be
@@ -57,10 +58,15 @@ const MEMORY_STORE_MAX_ENTRIES = 16;
  * transcript fetch when a retry lands on the same warm isolate.
  */
 export class MemoryTranscriptStore implements TranscriptStore {
-  private readonly entries = new Map<string, TranscriptResult>();
+  private readonly entries = new Map<string, { data: TranscriptResult; expires: number }>();
+  private prune() {
+    const now = Date.now();
+    for (const [key, entry] of this.entries) if (entry.expires <= now) this.entries.delete(key);
+  }
 
   async read(key: string, expected?: CacheIdentity): Promise<TranscriptResult | undefined> {
-    const entry = this.entries.get(key);
+    this.prune();
+    const entry = this.entries.get(key)?.data;
     if (!entry) return undefined;
     if (expected && (entry.provider !== expected.provider || entry.videoId !== expected.videoId)) {
       return undefined;
@@ -70,12 +76,13 @@ export class MemoryTranscriptStore implements TranscriptStore {
 
   async write(key: string, transcript: TranscriptResult): Promise<void> {
     const validated = cachedTranscriptSchema.parse(transcript) as TranscriptResult;
+    this.prune();
     this.entries.delete(key);
     while (this.entries.size >= MEMORY_STORE_MAX_ENTRIES) {
       const oldest = this.entries.keys().next().value;
       if (oldest === undefined) break;
       this.entries.delete(oldest);
     }
-    this.entries.set(key, validated);
+    this.entries.set(key, { data: validated, expires: Date.now() + CAPTION_REUSE_MS });
   }
 }

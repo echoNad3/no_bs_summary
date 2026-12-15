@@ -9,7 +9,7 @@ import {
   factResponseSchema,
   prepareFactSource,
 } from '../src/summary/facts.js';
-import { sourceBlocks } from '../src/summary/coverage.js';
+import { layoutParagraphCount, sourceBlocks } from '../src/summary/coverage.js';
 
 const source =
   'Alex announced a planned sale to support Jo and the crew. Blair accused Alex of wrongdoing. Alex denied it. The host said Blair offered no evidence. Blair sold a chain. The host speculated Blair was experiencing a mental health crisis.';
@@ -90,6 +90,21 @@ describe('source-backed fact cards', () => {
     expect(summary.points[1]?.body).toContain('whether the screenshots were genuine');
   });
 
+  it('accepts a closing caveat only when no other story intervenes', () => {
+    const draft = cards();
+    draft.content_type = 'other';
+    draft.qualifications = [
+      { topic_id: 1, evidence: 3, text: 'The exact reason remains unknown.' },
+    ];
+    const blocks = sourceBlocks(
+      'A study reported its conclusions and described the process. '.repeat(60),
+    );
+    expect(assembleFactCards(draft, blocks).points[0]?.body).toContain('exact reason');
+    draft.coverage_groups.push({ id: 2, subject: 'Separate topic', kind: 'story' });
+    draft.topics[2]!.coverage_group_id = 2;
+    draft.topics[2]!.evidence = [2];
+    expect(() => assembleFactCards(draft, blocks)).toThrow('outside its story');
+  });
   it('accepts a nearby setup note in a long lesson and rejects a distant one', () => {
     const data = cards();
     data.content_type = 'lesson';
@@ -618,4 +633,15 @@ describe('source-backed fact cards', () => {
       applyFactCompression(original, { topics: [edits[0], edits[1], { ...edits[2], id: 99 }] }),
     ).toThrow();
   });
+});
+
+it('allows long, dense narratives to fit evidence without expanding short sources', () => {
+  const topics = Array.from({ length: 7 }, () => ({ text: 'a substantive detail '.repeat(9) }));
+  const draft = { content_type: 'simple_story', coverage_groups: [{}], topics };
+  expect(layoutParagraphCount(draft, 3259)).toBe(4);
+  expect(layoutParagraphCount(draft, 700)).toBe(3);
+  expect(layoutParagraphCount({ ...draft, topics: topics.slice(1) }, 3259)).toBe(3);
+  expect(layoutParagraphCount({ ...draft, topics: [...topics, ...topics.slice(1, 4)] }, 2038)).toBe(
+    4,
+  );
 });

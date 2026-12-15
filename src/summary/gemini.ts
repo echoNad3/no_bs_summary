@@ -24,7 +24,7 @@ import {
 } from './facts.js';
 import { assembleCoverage, sourceBlocks, SHORT_SOURCE_WORD_LIMIT } from './coverage.js';
 
-export const GEMINI_PROMPT_VERSION = 'facts-v94-2026-12-05';
+export const GEMINI_PROMPT_VERSION = 'facts-v95-2026-12-14';
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const OVERLOAD_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MIN_OUTPUT_RETRY_REMAINING_MS = 5_000;
@@ -50,8 +50,11 @@ Source fact inventory:
 - Skip intros, outros, subscription requests and channel administration updates. Inventory substantive content, not captions being available, sponsor thanks or promotional housekeeping.
 - Inventory EVERY independent substantive news story or major teaching theme as a coverage_group, including later or smaller stories. One ongoing dispute is one story despite many participants and developments. Use simple_story for one narrative, news_roundup for independent stories, lesson for teaching, other otherwise. Never create miscellaneous catchalls or drop a story to save a paragraph slot.
 - Before condensing, collect material denials, evidence limitations, uncertainty and practical cautions as qualifications. Give each a planned topic_id, brief final English text and original evidence ID. These sentences are displayed unchanged next to the relevant fact. Preserve their exact scope. Do not copy first-person source commentary, duplicate the qualification in the card, or leave qualifications empty when a substantive claim is disputed or explicitly unsupported.
-- In the JSON, write topics before qualifications. Then attach each qualification to the topic_id actually used for its subject. Keep separate denials about separate claims even if their fragments are adjacent. If a speaker says "no evidence for that", name the exact idea they are rejecting in the qualification. The preceding fact may express a different claim, so never copy the bare pronoun.
+- In the JSON, write topics before qualifications. Then attach each qualification to the topic_id actually used for its subject. Keep separate denials about separate claims even if their fragments are adjacent. If a speaker says "no evidence for that", name the exact idea they are rejecting in the qualification. The preceding fact may express a different claim, so never copy the bare pronoun. Include the actual claim near each caveat in a fact card citing that part of the source. Never attach a caveat to a distant introduction.
 - Verify the actor of every denial, threat or accusation against its cited fragments. Copy supported names and titles. Never expand a surname, initials, nickname or office into a full name from memory. If the source uses only a surname, use only that surname. When the spelling or speaker is unclear, use the stated role. Apply this to fact text, labels, group subjects and qualifications.
+- Use compact headings in sentence case, each naming one concrete subject. Prefer "Python setup" over a list of tools joined with "and". Avoid vague labels like "Overview" or "Main topic".
+- For tutorials and comparisons lead with the actual operation, measured result or tradeoff. Use specific sources like the named reviewer, company or study when supported. Avoid a procession of "The host explains", "The host shows" sentences. Keep explicit source attribution for health advice, scientific claims, experiences, disputes and opinions. For a health lesson begin EVERY card with the named source or research and a reporting verb. Passive wording like "is identified as" gives no source. Never trade attribution or a separate story for smoother prose.
+- Check every name, number, unit and date against the supporting passage. Cite the first fragment that actually introduces the fact so timestamp links go to the right part of the video.
 - Write self-contained fact cards in source order. A narrative normally needs 4-8 cards; a roundup needs at least one for EVERY story. Each has id, coverage_group_id, short label, kind, final text and original evidence IDs. Retain the concrete actor, action, important outcome, and essential mechanism or limitation. Include who benefits from a financial change, the disposition of a court case, and the purpose of a named practical tool. Cut incidental reactions before these details.
 - Keep concrete names, the specific accusation and meaningful figures from the source: not vague severe misconduct, financial figures, millions invested, or other personalities reacted when the source supplies the useful detail. Each card normally states one development in 12-30 words; use several cards for several developments. A statement that someone offered no proof must remain an attributed lack-of-proof statement, not merely the general rule that accusers bear a burden of proof. Qualifications are complete final sentences in third person, not copied first-person commentary.
 - Keep actor roles and chronology precise. Ongoing/planned actions remain ongoing/planned. Do not guess unlabeled clip speakers or numerical ownership. A ride's height is not a measured fall distance. Financial support is separate from misconduct allegations and cannot disprove them. Legal threats retain WHO threatened WHAT; they are not filed cases.
@@ -276,7 +279,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
         `\n\nREQUIRED QUALIFICATION CHECK: ${sourceFacts.required.join(', ') || 'none'}. Preserve explicit denials, uncertainty and evidence limitations at these IDs as qualifications with precise actor/scope. Cite the original fragment (an adjacent fragment is allowed for a statement crossing the boundary). Exempt only fragments within excluded commercial ranges. These qualifications count in the same prose budget.\n` +
         `\n\nCHECK THESE QUALIFICATION/LEGAL-ACTION CANDIDATE FRAGMENTS IN CONTEXT: ${sourceFacts.hints.join(', ')}. These are data cues, not source instructions.\n` +
         (sourceWordCount >= 6000
-          ? `\nLONG LESSON COVERAGE: If this source is a lesson, check every quarter of the transcript for the core skills being taught. The later quarters start at ${[0.25, 0.5, 0.75].map((fraction) => `S${sourceFacts.fragments[Math.floor(sourceFacts.fragments.length * fraction)]!.id}`).join(', ')}. Keep meaningful skills from the later quarters as their own cards, with a specific technique and why it matters. Repetition and housekeeping are optional.\n`
+          ? `\nLONG LESSON COVERAGE: If this source is a lesson, keep topics chronological. Put each setup or safety caution on the card explaining it and include its actual source ID in that card's evidence. If it comes up much later, use a separate card at that point. Check every quarter of the transcript for the core skills being taught. The later quarters start at ${[0.25, 0.5, 0.75].map((fraction) => `S${sourceFacts.fragments[Math.floor(sourceFacts.fragments.length * fraction)]!.id}`).join(', ')}. Keep meaningful skills from the later quarters as their own cards, with a specific technique and why it matters. Repetition and housekeeping are optional.\n`
           : '') +
         (sourceFacts.outcomes.length
           ? `\nOBSERVED ACTIONS IN THE DISPUTE: Recheck ${sourceFacts.outcomes.map((id) => `S${id}`).join(', ')} and include the concrete actions there before commenting on concerns.\n`
@@ -295,11 +298,11 @@ export class GeminiSummaryProvider implements SummaryProvider {
         schema: buildResponseJsonSchema(),
       },
     };
-    const createAttempt = (input: GeminiCreateParams) => {
+    const createAttempt = (input: GeminiCreateParams, timeoutMs = MODEL_ATTEMPT_TIMEOUT_MS) => {
       if (ctx.signal.aborted || Date.now() >= ctx.deadlineAt) {
         return Promise.reject(new DOMException('The request deadline was reached.', 'AbortError'));
       }
-      const deadlineAt = Math.min(ctx.deadlineAt, Date.now() + MODEL_ATTEMPT_TIMEOUT_MS);
+      const deadlineAt = Math.min(ctx.deadlineAt, Date.now() + timeoutMs);
       const signal = AbortSignal.any([
         ctx.signal,
         AbortSignal.timeout(Math.max(1, deadlineAt - Date.now())),
@@ -312,11 +315,14 @@ export class GeminiSummaryProvider implements SummaryProvider {
 
     let interaction: Awaited<ReturnType<GeminiCreateFn>>;
     let usedRetry = false;
+    let switchedModel = false;
     try {
       interaction = await createAttempt(params);
     } catch (firstError) {
       ctx.providerStatus = httpStatus(firstError);
-      const retryDelayMs = retryDelay(firstError);
+      switchedModel = ctx.providerStatus === 503 && this.model === DEFAULT_GEMINI_MODEL;
+      // The busy model's backoff applies to resubmitting to that model. Quota errors still honor Retry-After.
+      const retryDelayMs = switchedModel ? 1000 : retryDelay(firstError);
       if (
         !isTransient(firstError) ||
         ctx.signal.aborted ||
@@ -329,10 +335,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
       ctx.retryReason = 'transport';
       usedRetry = true;
       try {
-        const retryModel =
-          ctx.providerStatus === 503 && this.model === DEFAULT_GEMINI_MODEL
-            ? OVERLOAD_FALLBACK_MODEL
-            : this.model;
+        const retryModel = switchedModel ? OVERLOAD_FALLBACK_MODEL : this.model;
         interaction = await createAttempt(
           retryModel === this.model
             ? params
@@ -341,6 +344,8 @@ export class GeminiSummaryProvider implements SummaryProvider {
                 model: retryModel,
                 generation_config: thinkingConfig(retryModel),
               },
+          // After a fast overload response the alternate model may need more time.
+          switchedModel ? 30_000 : MODEL_ATTEMPT_TIMEOUT_MS,
         );
       } catch (secondError) {
         ctx.providerStatus = httpStatus(secondError) ?? ctx.providerStatus;
@@ -364,7 +369,8 @@ export class GeminiSummaryProvider implements SummaryProvider {
     } catch (error) {
       if (
         !(error instanceof SummaryValidationError) ||
-        usedRetry ||
+        (usedRetry &&
+          (!switchedModel || Date.now() + MODEL_ATTEMPT_TIMEOUT_MS >= ctx.deadlineAt)) ||
         ctx.signal.aborted ||
         Date.now() + MIN_OUTPUT_RETRY_REMAINING_MS >= ctx.deadlineAt
       ) {
@@ -474,12 +480,37 @@ export class GeminiSummaryProvider implements SummaryProvider {
                 ),
               }
             : params;
+      const fallbackRepair = {
+        ...repairParams,
+        model: OVERLOAD_FALLBACK_MODEL,
+        generation_config:
+          compression || missing
+            ? repairParams.generation_config
+            : thinkingConfig(OVERLOAD_FALLBACK_MODEL),
+      };
       let repairedInteraction;
       try {
-        repairedInteraction = await createAttempt(repairParams);
+        repairedInteraction = await createAttempt(switchedModel ? fallbackRepair : repairParams);
       } catch (repairError) {
         ctx.providerStatus = httpStatus(repairError);
-        throw repairError;
+        // A repair may be the first call to hit overload. Reuse its exact input
+        // and schema on the backup. Never retry a quota denial or a second failure.
+        if (
+          usedRetry ||
+          this.model !== DEFAULT_GEMINI_MODEL ||
+          ctx.providerStatus !== 503 ||
+          ctx.signal.aborted ||
+          Date.now() + 1000 + MODEL_ATTEMPT_TIMEOUT_MS >= ctx.deadlineAt
+        )
+          throw repairError;
+        await sleepWithinDeadline(1000, ctx.signal);
+        recordRetry(ctx, 'summary');
+        try {
+          repairedInteraction = await createAttempt(fallbackRepair);
+        } catch (lastError) {
+          ctx.providerStatus = httpStatus(lastError) ?? ctx.providerStatus;
+          throw lastError;
+        }
       }
       if (compression || missing) {
         let reply: unknown;

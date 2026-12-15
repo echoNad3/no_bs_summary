@@ -79,6 +79,26 @@ export class ProductError extends Error {
   }
 }
 
+export function guestPasteRequired(): ProductError {
+  return new ProductError(
+    403,
+    'PASTE_REQUIRED',
+    'Automatic captions need owner access. Paste the transcript or enter your password in Settings.',
+  );
+}
+
+export function captionServiceCreditsExhausted(
+  diagnostics?: ProductError['diagnostics'],
+): ProductError {
+  return new ProductError(
+    503,
+    'CAPTION_SERVICE_CREDITS_EXHAUSTED',
+    "The app's caption service is out of credits. Paste the transcript or wait for credits to reset.",
+    undefined,
+    { ...diagnostics, providerStatus: 402 },
+  );
+}
+
 export class SummaryService {
   private readonly inFlight = new Map<string, Promise<SummarizeResponse>>();
 
@@ -213,6 +233,7 @@ export class SummaryService {
     requestOptions: SummaryRequestOptions,
     context: RequestContext,
   ): Promise<SummarizeResponse> {
+    if (this.options.transcriptProvider.name === 'manual') throw guestPasteRequired();
     if (requestOptions.beforeGenerate) {
       markStage(context, 'quota');
       const startedAt = Date.now();
@@ -346,6 +367,7 @@ function productErrorFromPipeline(error: PipelineError, context: RequestContext)
     );
   }
   if (error.stage === 'transcript') {
+    if (diagnostics.providerStatus === 402) return captionServiceCreditsExhausted(diagnostics);
     const noCaptions = /no (?:usable )?captions?\b/iu.test(error.message);
     return new ProductError(
       502,

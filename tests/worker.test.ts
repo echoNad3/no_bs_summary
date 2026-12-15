@@ -128,6 +128,125 @@ const generatingService = () => ({
 describe('raw transcript route', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it.each(['invalid', 'auth', 'network', 'empty'])(
+    'returns a guest allowance for a failed %s caption lookup',
+    async (reason) => {
+      const env = makeEnv({ FETCHTRANSCRIPT_API_KEY: 'owner', SUPADATA_API_KEY: 'backup' });
+      const generationQuota = Object.assign(new FakeGenerationQuota(), {
+        refundFree: vi.fn(async () => {}),
+      });
+      const upstream = vi.fn(async () => {
+        if (reason === 'network') throw new TypeError('lost connection');
+        return Response.json(
+          {},
+          { status: reason === 'auth' ? 401 : reason === 'empty' ? 402 : 200 },
+        );
+      });
+      vi.stubGlobal('fetch', upstream);
+      const deps = { generationQuota, rateLimiter: new SlidingWindowRateLimiter() };
+      const result = await handleRequest(summarizeRequest({ 'x-app-password': '' }), env, deps);
+      expect(result.status).toBeGreaterThanOrEqual(400);
+      expect(generationQuota.refundFree).toHaveBeenCalledWith(result.headers.get('x-request-id'));
+      expect(generationQuota.globalUsed).toBe(1);
+      expect(generationQuota.dailyUsed).toBe(1);
+      if (reason === 'empty') {
+        upstream.mockClear();
+        const raw = await handleRequest(
+          new Request('https://app.example.workers.dev/api/transcript?id=abcdefghijk'),
+          env,
+          deps,
+        );
+        expect(await raw.json()).toMatchObject({
+          error: { code: 'CAPTION_SERVICE_CREDITS_EXHAUSTED' },
+        });
+        expect(upstream).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('expires warm captions after the short reuse window', async () => {
+    const store = new MemoryTranscriptStore();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      await store.write('one', {
+        provider: 'supadata',
+        videoId: 'GkWPIssvVis',
+        language: 'en',
+        text: 'Short caption',
+      });
+      expect(await store.read('one')).toBeDefined();
+      clock.mockReturnValue(600000);
+      expect(await store.read('one')).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('keeps owner and guest pulls separate and shows balances only to owners', async () => {
+    const env = makeEnv({ FETCHTRANSCRIPT_API_KEY: 'owner', SUPADATA_API_KEY: 'guest' });
+    const deps = {
+      generationQuota: new FakeGenerationQuota(),
+      rateLimiter: new SlidingWindowRateLimiter(),
+    };
+    const upstream = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/v1/me') return Response.json({ maxCredits: 100, usedCredits: 7 });
+      if (url.hostname === 'api.supadata.ai')
+        return Response.json({
+          lang: 'en',
+          content: [{ text: 'Guest captions', offset: 0, duration: 2000 }],
+        });
+      return Response.json(
+        {
+          language: 'en',
+          video_id: 'GkWPIssvVis',
+          segments: [{ text: 'Owner captions', start: 0, duration: 2 }],
+        },
+        { headers: { 'X-Credits-Remaining': '91' } },
+      );
+    });
+    vi.stubGlobal('fetch', upstream);
+    const get = (path: string, owner = false) =>
+      handleRequest(
+        new Request('https://app.example.workers.dev/api/' + path, {
+          headers: owner ? { 'x-app-password': 'correct horse' } : {},
+        }),
+        env,
+        deps,
+      );
+    const path = 'transcript?id=GkWPIssvVis';
+    expect(await (await get(path, true)).json()).toMatchObject({ text: 'Owner captions' });
+    expect(await (await get(path)).json()).toMatchObject({ text: 'Guest captions' });
+    await get(path);
+    expect(await (await get('status')).json()).not.toHaveProperty('captionCredits');
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(await (await get('status', true)).json()).toMatchObject({
+      captionCredits: { fetchtranscript: 91, supadata: 93 },
+    });
+  });
+
+  it.each([{ SUPADATA_API_KEY: 'only' }, { FETCHTRANSCRIPT_API_KEY: 'only' }])(
+    'never spends a lone owner key on guest requests',
+    async (keys) => {
+      const env = makeEnv(keys);
+      const deps = {
+        generationQuota: new FakeGenerationQuota(),
+        rateLimiter: new SlidingWindowRateLimiter(),
+      };
+      const upstream = vi.fn();
+      vi.stubGlobal('fetch', upstream);
+      for (const request of [
+        summarizeRequest({ 'x-app-password': '' }),
+        new Request('https://app.example.workers.dev/api/transcript?id=GkWPIssvVis'),
+      ]) {
+        const res = await handleRequest(request, env, deps);
+        expect(await res.json()).toMatchObject({ error: { code: 'PASTE_REQUIRED' } });
+      }
+      expect(upstream).not.toHaveBeenCalled();
+      expect(deps.generationQuota.consumeCalls).toBe(0);
+    },
+  );
+
   it('copies every caption in provider order and uses the existing quota without invoking Gemini', async () => {
     const quota = new FakeGenerationQuota();
     const model = okService();
@@ -409,15 +528,16 @@ describe('worker request handling', () => {
       service,
       generationQuota,
     });
-    expect(wrong.status).toBe(200);
-    expect(generationQuota.consumeCalls).toBe(2);
+    expect(wrong.status).toBe(401);
+    expect(await wrong.json()).toMatchObject({ error: { code: 'INVALID_PASSWORD' } });
+    expect(generationQuota.consumeCalls).toBe(1);
 
     const accepted = await handleRequest(summarizeRequest(), env, { service, generationQuota });
     expect(accepted.status).toBe(200);
     expect(await accepted.json()).toEqual(response);
-    expect(generationQuota.consumeCalls).toBe(3);
-    expect(generationQuota.dailyUsed).toBe(3);
-    expect(generationQuota.globalUsed).toBe(2);
+    expect(generationQuota.consumeCalls).toBe(2);
+    expect(generationQuota.dailyUsed).toBe(2);
+    expect(generationQuota.globalUsed).toBe(1);
     expect(service.summarize).toHaveBeenLastCalledWith(
       { url: 'https://youtu.be/dQw4w9WgXcQ' },
       expect.objectContaining({ beforeGenerate: expect.any(Function) }),

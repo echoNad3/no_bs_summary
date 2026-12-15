@@ -76,6 +76,8 @@ export function withinDeadline<T>(
   const effectiveDeadlineAt = Math.min(context.deadlineAt, now + maxStageMs);
   const remaining = effectiveDeadlineAt - now;
   if (context.signal.aborted || remaining <= 0) {
+    // The operation may already be in flight, even if it aborted synchronously.
+    void operation.catch(() => undefined);
     return Promise.reject(new DeadlineAbortError(effectiveDeadlineAt));
   }
   return new Promise<T>((resolve, reject) => {

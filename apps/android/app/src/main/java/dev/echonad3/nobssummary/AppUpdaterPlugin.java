@@ -192,7 +192,7 @@ public class AppUpdaterPlugin extends Plugin {
         return new File(directory != null ? directory : context.getFilesDir(), FILE_NAME);
     }
 
-    private static boolean isValidUpdate(Context context, File file) {
+    static boolean isValidUpdate(Context context, File file) {
         if (!file.isFile() || file.length() == 0) return false;
         PackageManager packageManager = context.getPackageManager();
         int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P

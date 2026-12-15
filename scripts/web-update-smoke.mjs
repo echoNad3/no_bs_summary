@@ -24,6 +24,8 @@ const fixture = {
 };
 
 let serviceWorkerVersion = 1;
+let shellUnavailable = false;
+let failedShellRequests = 0;
 let holdSummary = false;
 let releaseHeldSummary;
 let summaryRequests = 0;
@@ -115,6 +117,24 @@ try {
   assert.equal(await page.locator('#result').isHidden(), true);
   assert.equal(summaryRequests, 1);
   report.checks.idleUpdatePreservesDraftWithoutRegeneration = true;
+  const draft = 'Private draft for the current video. Keep the text in memory.';
+  await page.locator('#paste-panel summary').click();
+  await page.locator('#pasted-captions').fill(draft);
+  await installUpdateRecorder(page, 'caption-draft');
+  serviceWorkerVersion = 4;
+  await page.evaluate(async () => {
+    await (await navigator.serviceWorker.ready).update();
+  });
+  await page.waitForFunction(() => globalThis.__nbsControllerChanges >= 1);
+  assert.equal(await page.locator('#pasted-captions').inputValue(), draft);
+  assert.equal(
+    await page.evaluate(() =>
+      JSON.stringify([localStorage, sessionStorage]).includes('Private draft'),
+    ),
+    false,
+  );
+  assert.equal(summaryRequests, 1);
+  report.checks.draftSurvivesUpdateWithoutStorage = true;
 
   await context.close();
   context = await browser.newContext({ viewport: { width: 360, height: 800 } });
@@ -152,6 +172,30 @@ try {
     null,
   );
   report.checks.resumedSameJobAfterLostAcknowledgmentOfflineAndReopen = true;
+
+  shellUnavailable = true;
+  const share = (url) => `${baseUrl}/share?launch=123#text=${encodeURIComponent(url)}&title=Saved`;
+  await reopened.goto(share(secondUrl));
+  await reopened.locator('#url').waitFor();
+  assert.equal(await reopened.locator('#url').inputValue(), secondUrl);
+  assert.equal(await reopened.locator('#title').inputValue(), 'Saved');
+  assert.equal(reopened.url(), `${baseUrl}/share`);
+  assert.ok(failedShellRequests > 0);
+  report.checks.cachedShareSurvivesServerOutage = true;
+  shellUnavailable = false;
+  await context.setOffline(true);
+  await reopened.goto(share(firstUrl));
+  await reopened.locator('#url').waitFor();
+  assert.equal(await reopened.locator('#url').inputValue(), firstUrl);
+  assert.equal(await reopened.locator('#title').inputValue(), 'Saved');
+  assert.equal(summaryRequests, 1);
+  report.checks.cachedShareOpensOffline = true;
+
+  await context.close();
+  context = await browser.newContext({ serviceWorkers: 'block' });
+  await checkAndroidUpdater(await context.newPage(), baseUrl);
+  report.checks.androidUpdaterPollsOnlyDuringDownloads = true;
+  report.checks.androidUpdaterResumesAfterInstaller = true;
 } catch (error) {
   failure = error;
   report.failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
@@ -171,6 +215,69 @@ try {
 }
 
 if (failure) throw failure;
+
+async function checkAndroidUpdater(page, baseUrl) {
+  await page.route('https://api.github.com/**', (route) =>
+    route.fulfill({ json: { tag_name: 'android-v24' } }),
+  );
+  await page.addInitScript(() => {
+    window.androidBridge = {};
+    window.checks = 0;
+    window.Capacitor = {
+      PluginHeaders: [
+        { name: 'App', methods: [{ name: 'getInfo', rtype: 'promise' }] },
+        {
+          name: 'AppUpdater',
+          methods: ['getStatus', 'download', 'install'].map((name) => ({ name, rtype: 'promise' })),
+        },
+      ],
+      async nativePromise(plugin, method) {
+        if (plugin === 'App') return { build: '23' };
+        if (method === 'download') return { status: 'downloading', progress: 20 };
+        if (method === 'install') return { status: 'installing', progress: 100, build: 24 };
+        window.checks++;
+        if (window.checks === 1) return { status: 'idle', progress: 0 };
+        if (window.checks === 2) {
+          return new Promise((resolve) => {
+            window.finishDownload = () => resolve({ status: 'ready', progress: 100, build: 24 });
+          });
+        }
+        if (window.checks === 4)
+          return new Promise((resolve) => {
+            window.resolveStale = () => resolve({ status: 'failed', progress: 0 });
+          });
+        return { status: 'ready', progress: 100, build: 24 };
+      },
+    };
+  });
+  await page.goto(baseUrl);
+  const settings = page.locator('#settings-button');
+  const action = page.locator('#app-update-action');
+  await settings.click();
+  await page.waitForFunction(() => window.checks === 1);
+  await page.waitForTimeout(600);
+  assert.equal(await page.evaluate(() => window.checks), 1);
+  await action.click();
+  await page.waitForFunction(() => window.finishDownload !== undefined);
+  await page.waitForTimeout(600);
+  assert.equal(await page.evaluate(() => window.checks), 2);
+  await page.evaluate(() => window.finishDownload());
+  await page.getByText('Install build 24', { exact: true }).waitFor();
+  await action.click();
+  await page.getByText('Installer opened', { exact: true }).waitFor();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.getByText('Install build 24', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.checks), 3);
+
+  await page.locator('#close-settings').click();
+  await settings.click();
+  await page.waitForFunction(() => window.resolveStale !== undefined);
+  await page.locator('#close-settings').click();
+  await settings.click();
+  await page.waitForFunction(() => window.checks === 5);
+  await page.evaluate(() => window.resolveStale());
+  assert.equal(await action.innerText(), 'Install build 24');
+}
 
 async function installUpdateRecorder(page, marker) {
   await page.evaluate((value) => {
@@ -193,6 +300,11 @@ async function waitFor(condition) {
 function createStaticServer() {
   return createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', 'http://localhost');
+    if (shellUnavailable && (url.pathname === '/' || url.pathname === '/share')) {
+      failedShellRequests++;
+      response.writeHead(503).end('Test outage');
+      return;
+    }
     if (url.pathname === '/sw.js') {
       const worker = await fs.readFile(path.join(pwaDir, 'sw.js'), 'utf8');
       response.setHeader('Content-Type', 'text/javascript; charset=utf-8');

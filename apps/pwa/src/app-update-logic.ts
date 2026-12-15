@@ -11,7 +11,8 @@ export function isDownloadedBuildInstallable(
   if (update.status !== 'ready' && update.status !== 'permission-required') return false;
 
   const downloadedBuild = update.build ?? null;
-  if (downloadedBuild === null) return false;
+  if (downloadedBuild === null || (installedBuild !== null && downloadedBuild < installedBuild))
+    return false;
   if (latestBuild !== null && downloadedBuild === latestBuild) return true;
   if (installedBuild === null) return false;
   if (latestBuild === null) return downloadedBuild >= installedBuild;

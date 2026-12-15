@@ -1,5 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
-import { parseSummaryRequest, ProductError, SummaryService } from './product/service.js';
+import {
+  captionServiceCreditsExhausted,
+  guestPasteRequired,
+  parseSummaryRequest,
+  ProductError,
+  SummaryService,
+} from './product/service.js';
 import type { SummaryRequestOptions } from './product/service.js';
 import type { SummarizeRequest, SummarizeResponse } from './product/schema.js';
 import { KvSummaryCache } from './product/kv-summary-cache.js';
@@ -19,13 +25,21 @@ import {
   type QuotaAccess,
 } from './generation-quota.js';
 import { cacheKey, MemoryTranscriptStore } from './transcript/store.js';
-import { sameLanguageFamily, videoIdSchema } from './transcript/provider.js';
-import { createRequestContext, requestTimedOut, withinDeadline } from './request-context.js';
+import { sameLanguageFamily, TranscriptError, videoIdSchema } from './transcript/provider.js';
+import {
+  createRequestContext,
+  requestTimedOut,
+  withinDeadline,
+  type RequestContext,
+} from './request-context.js';
 import {
   DEFAULT_GEMINI_MODEL,
   GEMINI_PROMPT_VERSION,
   GeminiSummaryProvider,
 } from './summary/gemini.js';
+import { HostedCaptions, supadataRemaining, type CaptionProvider } from './transcript/hosted.js';
+import { pastedCaptions } from './transcript/paste.js';
+import type { TranscriptProvider } from './transcript/provider.js';
 import { TranscriptApiProvider } from './transcript/transcriptapi.js';
 import { DEFAULT_END_TO_END_TIMEOUT_MS } from './config.js';
 import { fetchYouTubeVideoMetadata } from './video-metadata.js';
@@ -49,6 +63,8 @@ export interface WorkerEnv {
   SUMMARY_JOBS?: GenerationQuotaNamespaceLike;
   GEMINI_API_KEY?: string;
   TRANSCRIPTAPI_API_KEY?: string;
+  FETCHTRANSCRIPT_API_KEY?: string;
+  SUPADATA_API_KEY?: string;
   APP_PASSWORD?: string;
   GEMINI_MODEL?: string;
   END_TO_END_TIMEOUT_MS?: string;
@@ -191,7 +207,15 @@ async function routeRequest(
   if (request.method === 'GET' && url.pathname === '/api/health') {
     return json(
       200,
-      { status: 'ok', provider: 'transcriptapi', promptVersion: GEMINI_PROMPT_VERSION },
+      {
+        status: 'ok',
+        provider: env.FETCHTRANSCRIPT_API_KEY?.trim()
+          ? 'fetchtranscript'
+          : env.SUPADATA_API_KEY?.trim()
+            ? 'supadata'
+            : 'transcriptapi',
+        promptVersion: GEMINI_PROMPT_VERSION,
+      },
       corsHeaders,
     );
   }
@@ -209,6 +233,7 @@ async function routeRequest(
         access: ownerAccess ? 'owner' : 'free',
         dailyGeneration: ownerAccess ? generation.daily : null,
         freeGeneration: generation.free,
+        ...(ownerAccess ? await creditStatus(env, deps) : {}),
       },
       corsHeaders,
     );
@@ -222,7 +247,10 @@ async function routeRequest(
     return rawTranscript(request, url, env, deps, now, corsHeaders);
   }
 
-  if (request.method === 'POST' && url.pathname === '/api/summarize') {
+  if (
+    request.method === 'POST' &&
+    ['/api/summarize', '/api/summarize-transcript'].includes(url.pathname)
+  ) {
     return summarize(request, env, deps, now, corsHeaders);
   }
 
@@ -270,7 +298,10 @@ async function rawTranscript(
     );
   }
 
-  const providerName = 'transcriptapi';
+  const access = await requestAccess(request, env);
+  const provider = captionProvider(env, access, deps);
+  if (provider.name === 'manual') throw guestPasteRequired();
+  const providerName = provider.name;
   const englishKey = cacheKey(providerName, id.data, 'en');
   const defaultKey = cacheKey(providerName, id.data);
   const cached =
@@ -278,20 +309,16 @@ async function rawTranscript(
   if (cached?.rawText)
     return json(200, { text: cached.rawText, language: cached.language }, headers);
 
-  const apiKey = env.TRANSCRIPTAPI_API_KEY?.trim();
-  if (!apiKey)
-    throw new ProductError(500, 'SERVER_MISCONFIGURED', 'Transcript service is unavailable.');
   const { context, dispose } = createRequestContext(20_000);
+  let reservationId: string | undefined;
   try {
-    const access = (await passwordMatches(request.headers.get('x-app-password'), env.APP_PASSWORD))
-      ? 'owner'
-      : 'free';
+    reservationId = access === 'free' ? deps.requestId : undefined;
     try {
       await withinDeadline(
         (async () => {
           const requestTime = now();
           const quota = await generationQuotaRequestFor(request, env, requestTime);
-          await consumeGenerationQuota(quota, env, deps, requestTime, access);
+          await consumeGenerationQuota(quota, env, deps, requestTime, access, reservationId);
         })(),
         context,
         5_000,
@@ -305,10 +332,7 @@ async function rawTranscript(
       );
     }
 
-    const result = await withinDeadline(
-      new TranscriptApiProvider(apiKey).fetchRawTranscript(id.data, context),
-      context,
-    );
+    const result = await withinDeadline(provider.fetchRawTranscript(id.data, context), context);
     try {
       await withinDeadline(
         transcriptCache.write(
@@ -329,6 +353,10 @@ async function rawTranscript(
     return json(200, { text: result.rawText, language: result.language }, headers);
   } catch (error) {
     if (error instanceof ProductError) throw error;
+    if (reservationId) await refundFreeAllowance(env, deps, reservationId);
+    if (error instanceof TranscriptError && error.status === 402) {
+      throw captionServiceCreditsExhausted();
+    }
     if (requestTimedOut(error, context)) {
       throw new ProductError(
         504,
@@ -389,14 +417,21 @@ async function summarize(
   now: () => number,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
-  const ownerAccess = await passwordMatches(
-    request.headers.get('x-app-password'),
-    env.APP_PASSWORD,
-  );
+  const access = await requestAccess(request, env);
 
   enforceSummaryRateLimit(request, deps, now());
-  const input = await readJsonBody(request);
-  const access: QuotaAccess = ownerAccess ? 'owner' : 'free';
+  const manual = new URL(request.url).pathname === '/api/summarize-transcript';
+  const input = await readJsonBody(request, manual ? 1200000 : MAX_BODY_BYTES);
+  const pasted = manual
+    ? pastedCaptions((input as { transcript?: unknown } | null)?.transcript)
+    : undefined;
+  if (manual && !pasted)
+    throw new ProductError(
+      400,
+      'INVALID_TRANSCRIPT',
+      'Paste between 30 and 300,000 characters of caption text.',
+    );
+
   const result = await runSummary(
     input,
     env,
@@ -405,8 +440,9 @@ async function summarize(
     (requestTime) => generationQuotaRequestFor(request, env, requestTime),
     undefined,
     now,
+    pasted,
   );
-  return json(200, result, corsHeaders);
+  return json(200, result, { ...corsHeaders, 'Cache-Control': 'no-store' });
 }
 
 function enforceSummaryRateLimit(request: Request, deps: WorkerDeps, now: number): void {
@@ -430,8 +466,9 @@ async function runSummary(
   getQuota: (requestTime: number) => GenerationQuotaRequest | Promise<GenerationQuotaRequest>,
   onProgress?: SummaryRequestOptions['onProgress'],
   now: () => number = Date.now,
+  pasted?: TranscriptProvider,
 ): Promise<SummarizeResponse & { delivery?: { summaryCacheHit: boolean; requestMs: number } }> {
-  const service = deps.service ?? getService(env);
+  const service = deps.service ?? getService(env, access, deps, pasted);
   const reservationId = access === 'free' ? deps.requestId : undefined;
   let reserved = false;
   const requestOptions: SummaryRequestOptions = {
@@ -454,14 +491,7 @@ async function runSummary(
     result = await service.summarize(input, requestOptions);
   } catch (error) {
     if (reserved && reservationId && isRefundableSummaryFailure(error)) {
-      const quota = generationQuotaClient(env, deps);
-      try {
-        await quota.refundFree?.(reservationId);
-      } catch {
-        console.error(
-          JSON.stringify({ event: 'summary_allowance_refund_failed', requestId: reservationId }),
-        );
-      }
+      await refundFreeAllowance(env, deps, reservationId);
     }
     throw error;
   }
@@ -487,22 +517,29 @@ async function runSummary(
     : result;
 }
 
+async function refundFreeAllowance(env: WorkerEnv, deps: WorkerDeps, reservationId: string) {
+  try {
+    await generationQuotaClient(env, deps).refundFree?.(reservationId);
+  } catch {
+    console.error(
+      JSON.stringify({ event: 'summary_allowance_refund_failed', requestId: reservationId }),
+    );
+  }
+}
+
 function isRefundableSummaryFailure(error: unknown): boolean {
   if (!(error instanceof ProductError)) return false;
-  const status = error.diagnostics?.providerStatus;
-  return (
-    [
-      'TRANSCRIPT_TIMEOUT',
-      'TRANSCRIPT_CACHE_FAILED',
-      'MODEL_BUSY',
-      'MODEL_RATE_LIMITED',
-      'SUMMARY_TIMEOUT',
-      'SUMMARY_FAILED',
-      'DEADLINE_EXCEEDED',
-    ].includes(error.code) ||
-    (error.code === 'TRANSCRIPT_FAILED' &&
-      (error.diagnostics?.captionsUnavailable || status === 429 || (status ?? 0) >= 500))
-  );
+  return [
+    'TRANSCRIPT_FAILED',
+    'CAPTION_SERVICE_CREDITS_EXHAUSTED',
+    'TRANSCRIPT_TIMEOUT',
+    'TRANSCRIPT_CACHE_FAILED',
+    'MODEL_BUSY',
+    'MODEL_RATE_LIMITED',
+    'SUMMARY_TIMEOUT',
+    'SUMMARY_FAILED',
+    'DEADLINE_EXCEEDED',
+  ].includes(error.code);
 }
 
 interface SummaryJobStart {
@@ -546,14 +583,14 @@ async function summaryJob(
   if (request.method === 'POST') {
     enforceSummaryRateLimit(request, deps, now());
     const { input } = parseSummaryRequest(await readJsonBody(request));
-    const [{ userKey }, owner] = await Promise.all([
+    const [{ userKey }, access] = await Promise.all([
       generationQuotaRequestFor(request, env, now()),
-      passwordMatches(request.headers.get('x-app-password'), env.APP_PASSWORD),
+      requestAccess(request, env),
     ]);
     body = JSON.stringify({
       input,
       userKey,
-      access: owner ? 'owner' : 'free',
+      access,
       requestId: deps.requestId,
     });
   }
@@ -825,6 +862,18 @@ function corsHeadersFor(request: Request, url: URL): Record<string, string> | un
   };
 }
 
+async function requestAccess(request: Request, env: WorkerEnv): Promise<QuotaAccess> {
+  const supplied = request.headers.get('x-app-password');
+  if (await passwordMatches(supplied, env.APP_PASSWORD)) return 'owner';
+  if (supplied?.trim())
+    throw new ProductError(
+      401,
+      'INVALID_PASSWORD',
+      'Incorrect owner password. Fix it in Settings or leave it blank for guest access.',
+    );
+  return 'free';
+}
+
 export async function passwordMatches(
   supplied: string | null,
   expected: string | undefined,
@@ -854,7 +903,7 @@ export async function passwordMatches(
   return difference === 0;
 }
 
-async function readJsonBody(request: Request): Promise<unknown> {
+async function readJsonBody(request: Request, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
   const contentType = request.headers.get('content-type') ?? '';
   if (!contentType.toLowerCase().startsWith('application/json')) {
     throw new ProductError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Use application/json.');
@@ -868,7 +917,7 @@ async function readJsonBody(request: Request): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         await reader.cancel();
         throw new ProductError(413, 'REQUEST_TOO_LARGE', 'Request body is too large.');
       }
@@ -916,10 +965,106 @@ async function serveAsset(request: Request, env: WorkerEnv): Promise<Response> {
   return response;
 }
 
-export function getService(env: WorkerEnv): SummaryService {
+type CaptionSource = 'supadata' | 'fetchtranscript';
+type Balance = { remaining: number; checkedAt: number };
+const balanceKey = (source: CaptionSource) => 'caption-balance:v2:' + source;
+
+async function lastBalance(
+  env: WorkerEnv,
+  source: CaptionSource,
+  ctx: RequestContext,
+): Promise<Balance | undefined> {
+  try {
+    const raw = await withinDeadline(env.SUMMARIES.get(balanceKey(source)), ctx, 400);
+    if (!raw) return;
+    const record = JSON.parse(raw) as Balance;
+    if (
+      Number.isSafeInteger(record.remaining) &&
+      record.remaining >= 0 &&
+      Number.isSafeInteger(record.checkedAt)
+    )
+      return record;
+  } catch {
+    /* A balance read must never prevent a caption lookup. */
+  }
+}
+function recordBalance(env: WorkerEnv, deps: WorkerDeps, source: CaptionSource, remaining: number) {
+  const checkedAt = (deps.now ?? Date.now)();
+  const write = env.SUMMARIES.put(balanceKey(source), JSON.stringify({ remaining, checkedAt }), {
+    expirationTtl: 35 * 86400,
+  }).catch(() => undefined);
+  deps.waitUntil?.(write);
+}
+async function creditStatus(env: WorkerEnv, deps: WorkerDeps) {
+  const key = env.SUPADATA_API_KEY?.trim();
+  if (!key && !env.FETCHTRANSCRIPT_API_KEY?.trim()) return {};
+  const run = createRequestContext(3500);
+  try {
+    const [live, ft, last] = await Promise.all([
+      key ? supadataRemaining(key).catch(() => undefined) : undefined,
+      env.FETCHTRANSCRIPT_API_KEY?.trim()
+        ? lastBalance(env, 'fetchtranscript', run.context)
+        : undefined,
+      key ? lastBalance(env, 'supadata', run.context) : undefined,
+    ]);
+    if (live !== undefined && live !== last?.remaining) recordBalance(env, deps, 'supadata', live);
+    return {
+      captionCredits: { supadata: live ?? last?.remaining, fetchtranscript: ft?.remaining },
+      captionCheckedAt: {
+        supadata: live === undefined ? last?.checkedAt : (deps.now ?? Date.now)(),
+        fetchtranscript: ft?.checkedAt,
+      },
+    };
+  } finally {
+    run.dispose();
+  }
+}
+function captionProvider(env: WorkerEnv, access: QuotaAccess, deps: WorkerDeps): CaptionProvider {
+  const owner = env.FETCHTRANSCRIPT_API_KEY?.trim();
+  const secondary = env.SUPADATA_API_KEY?.trim();
+  function hosted(source: CaptionSource, key: string, backup?: CaptionProvider) {
+    return new HostedCaptions(
+      source,
+      key,
+      (remaining) => recordBalance(env, deps, source, remaining),
+      backup,
+      async (ctx) => {
+        const record = await lastBalance(env, source, ctx);
+        if (!record || record.remaining !== 0) return false;
+        const now = (deps.now ?? Date.now)();
+        // A zero balance is advisory. Recheck after a UTC month boundary or a day
+        // in case the provider resets on the account anniversary or receives a top-up.
+        return (
+          now - record.checkedAt < 86400000 &&
+          new Date(now).getUTCMonth() === new Date(record.checkedAt).getUTCMonth()
+        );
+      },
+    );
+  }
+  const supa = secondary ? hosted('supadata', secondary) : undefined;
+  if (access === 'owner' && owner) return hosted('fetchtranscript', owner, supa);
+  if (supa && (access === 'owner' || owner)) return supa;
+  if (owner || supa) {
+    // Leave saved summaries available. Guests may never draw on a lone owner's key.
+    const unavailable = async (): Promise<never> => {
+      throw new TranscriptError('Guest lookup unavailable.', 403);
+    };
+    return { name: 'manual', fetchTranscript: unavailable, fetchRawTranscript: unavailable };
+  }
+  const legacy = env.TRANSCRIPTAPI_API_KEY?.trim();
+  if (!legacy)
+    throw new ProductError(500, 'SERVER_MISCONFIGURED', 'Transcript service is unavailable.');
+  return new TranscriptApiProvider(legacy);
+}
+
+export function getService(
+  env: WorkerEnv,
+  access: QuotaAccess = 'free',
+  deps: WorkerDeps = {},
+  pasted?: TranscriptProvider,
+): SummaryService {
   const geminiKey = env.GEMINI_API_KEY?.trim();
-  const transcriptKey = env.TRANSCRIPTAPI_API_KEY?.trim();
-  if (!geminiKey || !transcriptKey) {
+  if (!geminiKey) {
     throw new ProductError(
       500,
       'SERVER_MISCONFIGURED',
@@ -929,10 +1074,17 @@ export function getService(env: WorkerEnv): SummaryService {
   const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const timeoutMs = configuredLimit(env.END_TO_END_TIMEOUT_MS) ?? DEFAULT_END_TO_END_TIMEOUT_MS;
   return new SummaryService({
-    transcriptProvider: new TranscriptApiProvider(transcriptKey),
+    transcriptProvider: pasted ?? captionProvider(env, access, deps),
     summaryProvider: new GeminiSummaryProvider(geminiKey, model),
-    cache: transcriptCache,
-    summaryCache: new KvSummaryCache(env.SUMMARIES),
+    cache: pasted ? new MemoryTranscriptStore() : transcriptCache,
+    summaryCache: pasted
+      ? {
+          async read() {
+            return undefined;
+          },
+          async write() {},
+        }
+      : new KvSummaryCache(env.SUMMARIES),
     summaryModel: model,
     summaryPromptVersion: GEMINI_PROMPT_VERSION,
     timeoutMs,

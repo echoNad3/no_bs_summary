@@ -164,13 +164,18 @@ try {
       contentType: 'application/json',
       body: JSON.stringify({
         status: 'ok',
-        access: 'owner',
-        dailyGeneration: {
-          used: 0,
-          limit: 100,
-          remaining: 100,
-          resetsAt: '2026-08-30T00:00:00.000Z',
-        },
+        access: route.request().headers()['x-app-password'] === 'wrong' ? 'free' : 'owner',
+        captionCredits: { fetchtranscript: 7, supadata: 0 },
+        captionCheckedAt: { fetchtranscript: Date.now(), supadata: Date.now() },
+        dailyGeneration:
+          route.request().headers()['x-app-password'] === 'wrong'
+            ? null
+            : {
+                used: 0,
+                limit: 100,
+                remaining: 100,
+                resetsAt: '2026-08-30T00:00:00.000Z',
+              },
         freeGeneration: {
           user: {
             used: 0,
@@ -213,16 +218,29 @@ try {
   assert.equal(await pwaSettings.isVisible(), false);
   await pwaPage.locator('#settings-button').click();
   assert.equal(await pwaSettings.isVisible(), true);
+  await pwaPage.locator('#password').fill('wrong');
+  await pwaPage.locator('#test-connection').click();
+  await waitForText(
+    pwaPage.locator('#connection-status'),
+    'Incorrect owner password. Clear it for guest access.',
+  );
+  assert.equal(await pwaPage.locator('#caption-balances').isHidden(), true);
   await pwaPage.locator('#password').fill('test-password');
   await pwaPage.locator('#text-size').selectOption('large');
   assert.equal(await pwaPage.locator('html').getAttribute('data-text-size'), 'large');
   await pwaPage.locator('#test-connection').click();
   await waitForText(pwaPage.locator('#connection-status'), 'Connected · 100/100 daily remaining');
   assert.equal(await pwaPage.locator('#connection-status').getAttribute('data-state'), 'success');
+  await waitForText(pwaPage.locator('#fetchtranscript-left'), 'Low · 7 left');
+  await waitForText(pwaPage.locator('#supadata-left'), 'Empty');
+  assert.match(await pwaPage.locator('#fetchtranscript-checked').innerText(), /Last checked/);
+  report.checks.ownerBalanceWarning = true;
   await waitForText(pwaPage.locator('#free-user-usage'), '5/5 left');
   await waitForText(pwaPage.locator('#free-shared-usage'), '50/50 left');
   assert.equal(
-    await pwaPage.locator('#settings-dialog a[href*="transcriptapi.com/billing"]').isVisible(),
+    await pwaPage
+      .locator('#settings-dialog a[href*="support.google.com/youtube/answer/15930243"]')
+      .isVisible(),
     true,
   );
   assert.equal(
@@ -353,13 +371,18 @@ try {
       headers: { 'access-control-allow-origin': '*' },
       body: JSON.stringify({
         status: 'ok',
-        access: 'owner',
-        dailyGeneration: {
-          used: 4,
-          limit: 100,
-          remaining: 96,
-          resetsAt: '2026-08-09T00:00:00.000Z',
-        },
+        access: route.request().headers()['x-app-password'] === 'wrong' ? 'free' : 'owner',
+        captionCredits: { fetchtranscript: 7, supadata: 0 },
+        captionCheckedAt: { fetchtranscript: Date.now(), supadata: Date.now() },
+        dailyGeneration:
+          route.request().headers()['x-app-password'] === 'wrong'
+            ? null
+            : {
+                used: 4,
+                limit: 100,
+                remaining: 96,
+                resetsAt: '2026-08-09T00:00:00.000Z',
+              },
         freeGeneration: {
           user: {
             used: 1,
@@ -427,7 +450,7 @@ try {
   await waitForText(sidePanelPage.locator('#free-shared-usage'), '42/50 left');
   assert.equal(
     await sidePanelPage
-      .locator('#settings-dialog a[href*="transcriptapi.com/billing"]')
+      .locator('#settings-dialog a[href*="support.google.com/youtube/answer/15930243"]')
       .isVisible(),
     true,
   );
@@ -611,6 +634,89 @@ try {
   report.checks.errorState = true;
   report.checks.safeDiagnostics = true;
 
+  for (const page of [pwaPage, sidePanelPage]) {
+    const sample = '0:00\nPrivate caption text for the pasted transcript smoke check.';
+    await page.route('**/api/summarize-transcript', async (route) => {
+      const body = route.request().postDataJSON();
+      assert.equal(body.transcript, sample);
+      assert.equal(body.url, youtubeUrl);
+      await route.fulfill({
+        status: 200,
+        json: summaryFixture,
+        headers: { 'access-control-allow-origin': '*' },
+      });
+    });
+    await page.locator('#url').fill('');
+    await page.locator('#paste-panel summary').click();
+    const paste = page.locator('#pasted-captions');
+    await paste.evaluate((field) => {
+      field.value = 'x'.repeat(300001);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    assert.equal((await paste.inputValue()).length, 300001);
+    assert.equal(await page.locator('#submit').isDisabled(), true);
+    assert.match(await page.locator('#paste-count').innerText(), /Nothing was cut/);
+    await paste.fill(sample);
+    const before = requests.filter((u) => u.includes('/api/transcript?')).length;
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text) => {
+            globalThis.__nbsRawCopy = text;
+            await new Promise((resolve) => {
+              globalThis.__finishCopy = resolve;
+            });
+          },
+        },
+      });
+    });
+    await page.locator('#copy-transcript').click();
+    await page.waitForFunction(() => !!globalThis.__finishCopy);
+    assert.equal(await page.locator('#submit').isDisabled(), true);
+    await page.evaluate(() => globalThis.__finishCopy());
+    await waitForText(page.locator('#transcript-status'), 'Transcript copied.');
+    assert.equal(await page.evaluate(() => globalThis.__nbsRawCopy), sample);
+    assert.equal(requests.filter((u) => u.includes('/api/transcript?')).length, before);
+    await page.locator('#url').fill(youtubeUrl + '&t=60');
+    await page.locator('#url').fill(youtubeUrl);
+    assert.equal(await paste.inputValue(), sample);
+    await assertNoHorizontalOverflow(page);
+    await page.locator('#submit').click();
+    await waitForText(page.locator('#status'), 'Summary ready.');
+    assert.equal(
+      await page.evaluate(() => JSON.stringify(localStorage).includes('Private caption text')),
+      false,
+    );
+    await page.locator('#url').fill(secondYoutubeUrl);
+    assert.equal(await page.locator('#pasted-captions').inputValue(), '');
+    await page.route(
+      '**/api/summary-job',
+      (route) =>
+        route.fulfill({
+          status: 503,
+          headers: { 'access-control-allow-origin': '*' },
+          json: {
+            error: {
+              code: 'CAPTION_SERVICE_CREDITS_EXHAUSTED',
+              message: 'Paste the transcript instead.',
+            },
+          },
+        }),
+      { times: 1 },
+    );
+    await page.locator('#submit').click();
+    await waitForText(page.locator('#status'), 'Paste the transcript instead.');
+    assert.equal(await page.locator('#retry-request').isHidden(), true);
+    assert.equal(await paste.isVisible(), true);
+    assert.equal(await page.locator('#submit').innerText(), 'Paste transcript');
+    await page.locator('#submit').click();
+    assert.equal(await paste.evaluate((field) => document.activeElement === field), true);
+    await paste.fill(sample);
+    assert.equal(await page.locator('#submit').innerText(), 'Summarize pasted text');
+    await paste.fill('');
+  }
+  report.checks.pastedCaptions = true;
   const sharedPage = await context.newPage();
   await sharedPage.setViewportSize({ width: 412, height: 915 });
   await sharedPage.goto(
@@ -620,6 +726,12 @@ try {
   assert.equal(await sharedPage.locator('#title').inputValue(), 'Shared video');
   assert.equal(new URL(sharedPage.url()).search, '');
   await assertNoHorizontalOverflow(sharedPage);
+  await sharedPage.goto(
+    `${baseUrl}/share?launch=123#title=Native+share&text=${encodeURIComponent('Watch ' + secondYoutubeUrl)}`,
+  );
+  await waitForValue(sharedPage.locator('#url'), secondYoutubeUrl);
+  assert.equal(await sharedPage.locator('#title').inputValue(), 'Native share');
+  assert.equal(sharedPage.url(), baseUrl + '/share');
   report.checks.androidShareTarget = true;
 
   const desktopPage = await context.newPage();
@@ -644,7 +756,9 @@ try {
   await context.setOffline(false);
   report.checks.firstOfflineLaunch = true;
 
-  const transcriptRequests = requests.filter((url) => /transcriptapi\.com/iu.test(url));
+  const transcriptRequests = requests.filter((url) =>
+    /transcriptapi\.com|api\.supadata\.ai|api\.fetchtranscript\.com/iu.test(url),
+  );
   report.transcriptApiRequests = transcriptRequests.length;
   assert.deepEqual(transcriptRequests, []);
   assert.deepEqual(pageErrors, []);
@@ -656,12 +770,15 @@ try {
   assert.deepEqual(unexpectedRequestFailures, []);
 
   const unexpectedResponses = responses.filter(
-    ({ url, status }) => !(url === productionApiUrl && status === 502),
+    ({ url, status }) =>
+      !(url === productionApiUrl && status === 502) &&
+      !([productionApiUrl, localJobUrl].includes(url) && status === 503),
   );
   assert.deepEqual(unexpectedResponses, []);
   const unexpectedConsoleErrors = consoleErrors.filter(
     ({ text, url }) =>
       !/Failed to load resource.*400 \(Bad Request\)/iu.test(text) &&
+      !/Failed to load resource.*503 \(Service Unavailable\)/iu.test(text) &&
       !/Failed to load resource.*502 \(Bad Gateway\)/iu.test(text) &&
       !(url === `${baseUrl}/` && /ERR_INTERNET_DISCONNECTED/iu.test(text)),
   );
@@ -947,7 +1064,7 @@ async function assertSettingsPolish(page, expectPhoneWidth = false) {
   assert.deepEqual(geometry.resourceOrder, [
     'Chrome extension',
     'GitHub repo',
-    'TranscriptAPI billing',
+    'Find a transcript',
   ]);
 }
 

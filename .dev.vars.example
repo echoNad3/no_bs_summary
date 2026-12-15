@@ -1,4 +1,7 @@
 # Copy this file to `.dev.vars` for local `wrangler dev`. Never commit `.dev.vars`.
 GEMINI_API_KEY=
-TRANSCRIPTAPI_API_KEY=
+# Both keys: FetchTranscript for owners, Supadata for guests and owner failover.
+# With just one key, automatic lookups are owner-only.
+FETCHTRANSCRIPT_API_KEY=
+SUPADATA_API_KEY=
 APP_PASSWORD=

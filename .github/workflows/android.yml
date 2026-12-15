@@ -67,7 +67,7 @@ jobs:
         working-directory: apps/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug -PappBuildNumber=${{ github.run_number }}
+          ./gradlew assembleDebug :app:lintDebug -PappBuildNumber=${{ github.run_number }}
 
       - name: Write checksum and release notes
         run: |

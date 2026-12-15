@@ -71,21 +71,22 @@ const baseline = await import(pathToFileURL(path.resolve(baselinePath)).href);
 const candidate = await import(pathToFileURL(candidatePath).href);
 const sources = cases.map((c) => {
   const raw = JSON.parse(readFileSync(c.path, 'utf8').replace(/^\uFEFF/u, ''));
-  const text =
-    typeof raw.text === 'string'
-      ? raw.text
-      : candidate.normalizeSegments(
-          raw.transcript.map((s) => ({
-            text: s.text,
-            startMs: Math.round(s.start * 1000),
-            durationMs: Math.round(s.duration * 1000),
-          })),
-        ).text;
+  const normalized = raw.transcript
+    ? candidate.normalizeSegments(
+        raw.transcript.map((s) => ({
+          text: s.text,
+          startMs: Math.round(s.start * 1000),
+          durationMs: Math.round(s.duration * 1000),
+        })),
+      )
+    : undefined;
+  const text = typeof raw.text === 'string' ? raw.text : (normalized?.text ?? '');
   if (!text.trim()) throw new Error(`Empty source: ${c.name}`);
   return {
     ...c,
     text,
     language: raw.language ?? 'en',
+    segments: raw.segments ?? normalized?.segments,
     sourceHash: createHash('sha256').update(text).digest('hex'),
   };
 });
@@ -192,6 +193,7 @@ for (const source of sources) {
       try {
         const result = await provider.summarize(source.text, context, {
           transcriptLanguage: source.language,
+          segments: source.segments,
         });
         const points = module.parseCanonicalSummaryPoints(result.summary);
         const bodyWords = points.map((point) => module.countWords(point.body));
@@ -202,6 +204,9 @@ for (const source of sources) {
           words: module.countGeneratedWords(result.verdict, result.reason, points),
           bodyWords,
           lengthRatio: Math.max(...bodyWords) / Math.min(...bodyWords),
+          timestampsOrdered:
+            result.startSeconds?.length === points.length &&
+            result.startSeconds.every((t, i, ts) => t >= 0 && (!i || t >= ts[i - 1])),
           genericPrefixes: (result.summary.match(/the speaker reports:/giu) ?? []).length,
         });
       } catch (error) {
