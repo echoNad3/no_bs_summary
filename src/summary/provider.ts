@@ -249,7 +249,7 @@ export function startsLikeAiCopy(text: string): boolean {
 }
 
 function startsLikeBadReason(text: string): boolean {
-  return /^(?:(?:the|this)\s+video\s+(?:is|offers|provides|covers|discusses)|the\s+creator\s+(?:is|offers|provides)|this\s+is)\b/iu.test(
+  return /^(?:(?:the|this)\s+(?:video|report|segment|episode)\s+(?:is|offers|provides|covers|discusses)|the\s+creator\s+(?:is|offers|provides)|this\s+is)\b/iu.test(
     text.trim(),
   );
 }

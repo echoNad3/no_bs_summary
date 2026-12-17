@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { decisionGaps } from '../src/summary/decisions.js';
 import {
   assembleFactCards,
   factQualificationHints,
@@ -9,7 +10,11 @@ import {
   factResponseSchema,
   prepareFactSource,
 } from '../src/summary/facts.js';
-import { layoutParagraphCount, sourceBlocks } from '../src/summary/coverage.js';
+import {
+  appendQualification,
+  layoutParagraphCount,
+  sourceBlocks,
+} from '../src/summary/coverage.js';
 
 const source =
   'Alex announced a planned sale to support Jo and the crew. Blair accused Alex of wrongdoing. Alex denied it. The host said Blair offered no evidence. Blair sold a chain. The host speculated Blair was experiencing a mental health crisis.';
@@ -103,6 +108,47 @@ describe('source-backed fact cards', () => {
     draft.coverage_groups.push({ id: 2, subject: 'Separate topic', kind: 'story' });
     draft.topics[2]!.coverage_group_id = 2;
     draft.topics[2]!.evidence = [2];
+    expect(() => assembleFactCards(draft, blocks)).toThrow('outside its story');
+  });
+  it('links a delayed roundup rebuttal only with matching subject and uninterrupted evidence', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    draft.topics[0]!.text = 'Researchers predict better harvests.';
+    draft.qualifications = [{ topic_id: 1, evidence: 4, text: 'Farmers dispute the prediction.' }];
+    const blocks = sourceBlocks(
+      'Researchers predict better harvests. ' +
+        'word '.repeat(76) +
+        'Researchers expect larger harvests. ' +
+        'word '.repeat(36) +
+        'Farmers dispute the prediction.',
+    );
+    expect(assembleFactCards(draft, blocks).points[0]?.body).toContain('Farmers dispute');
+    draft.qualifications[0]!.text = 'Journalists dismiss the forecast.';
+    expect(() => assembleFactCards(draft, blocks)).toThrow('outside its story');
+    draft.qualifications[0]!.text = 'Farmers dispute the prediction.';
+    draft.topics[0]!.text = 'Researchers predict rising interest rates.';
+    expect(() => assembleFactCards(draft, blocks)).toThrow('outside its story');
+    draft.topics[0]!.text = 'Researchers predict better harvests.';
+    draft.excluded = [{ start: 2, end: 2 }];
+    expect(() => assembleFactCards(draft, blocks)).toThrow('outside its story');
+  });
+  it('allows a lesson to explain a hypothesis before qualifying it, only for the same subject', () => {
+    const draft = cards();
+    draft.content_type = 'lesson';
+    draft.coverage_groups[0]!.kind = 'theme';
+    draft.topics[0]!.text = 'The teacher theorizes that layers might recognize shapes.';
+    draft.qualifications = [
+      { topic_id: 1, evidence: 7, text: 'Whether this works remains uncertain.' },
+    ];
+    const blocks = sourceBlocks(
+      'The layers might recognize shapes. ' +
+        'word '.repeat(195) +
+        'Layers can recognize simple shapes. ' +
+        'word '.repeat(35) +
+        'Whether this works remains uncertain.',
+    );
+    expect(assembleFactCards(draft, blocks).points[0]?.body).toContain('remains uncertain');
+    draft.topics[0]!.text = 'The teacher theorizes that planets might support life.';
     expect(() => assembleFactCards(draft, blocks)).toThrow('outside its story');
   });
   it('accepts a nearby setup note in a long lesson and rejects a distant one', () => {
@@ -640,8 +686,601 @@ it('allows long, dense narratives to fit evidence without expanding short source
   const draft = { content_type: 'simple_story', coverage_groups: [{}], topics };
   expect(layoutParagraphCount(draft, 3259)).toBe(4);
   expect(layoutParagraphCount(draft, 700)).toBe(3);
-  expect(layoutParagraphCount({ ...draft, topics: topics.slice(1) }, 3259)).toBe(3);
+  expect(layoutParagraphCount({ ...draft, topics: topics.slice(1) }, 3259)).toBe(4);
+  expect(layoutParagraphCount({ ...draft, topics: topics.slice(1) }, 863)).toBe(4);
+  expect(layoutParagraphCount({ ...draft, topics: topics.slice(1) }, 800)).toBe(3);
+  expect(
+    layoutParagraphCount(
+      { ...draft, topics: topics.map(() => ({ text: 'One short fact.' })) },
+      863,
+    ),
+  ).toBe(3);
   expect(layoutParagraphCount({ ...draft, topics: [...topics, ...topics.slice(1, 4)] }, 2038)).toBe(
-    4,
+    5,
   );
+});
+
+describe('cross-video regression cases', () => {
+  it('distinguishes a digit count from the output range only when the classes are explicit', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.content_type = 'lesson';
+    draft.topics[0]!.text =
+      'The host explains that the network converts a pixel grid into a single digit output from 0 to 10.';
+    const source = 'The output layer has 10 neurons, each representing one of the digits.';
+    expect(assembleFactCards(draft, sourceBlocks(source)).points[0]?.body).toBe(
+      'The network converts a pixel grid into one of ten digits.',
+    );
+    expect(
+      assembleFactCards(draft, sourceBlocks('There are 11 output classes.')).points[0]?.body,
+    ).toContain('from 0 to 10');
+    draft.topics[0]!.text = 'The network outputs a digit classification between 0 and 10.';
+    expect(assembleFactCards(draft, sourceBlocks(source)).points[0]?.body).toBe(
+      'The network outputs one of ten digits.',
+    );
+  });
+
+  it('separates dialogue repetitions from speeds in both the verdict and summary', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.content_type = 'lesson';
+    draft.reason = 'Jump to the three-speed shadowing exercise for speaking practice.';
+    draft.topics[0]!.text = 'The hosts read a dialogue at three speeds.';
+    const source =
+      'Wir hören das Gespräch dreimal. Wenn wir es ein drittes Mal hören, übernimmst du meine Rolle.';
+    const out = assembleFactCards(draft, sourceBlocks(source));
+    expect(out.points[0]?.body).toContain('in three rounds');
+    expect(out.reason).toContain('three-round');
+    const speeds = source + ' Wir üben in drei verschiedenen Geschwindigkeiten.';
+    expect(assembleFactCards(draft, sourceBlocks(speeds)).points[0]?.body).toContain(
+      'at three speeds',
+    );
+  });
+
+  it('does not repeat a denied dismissal or a project-total explanation with no new facts', () => {
+    const denial =
+      'The minister denied ordering the dismissals, citing legal limits on government interference.';
+    const statement =
+      'The minister denies involvement in the dismissals, citing legal limits on government interference.';
+    expect(appendQualification(denial, statement)).toBe(denial);
+    for (const other of [
+      statement.replace('minister', 'chair'),
+      statement.replace('dismissals', 'payments'),
+      statement.replace('.', ' since May.'),
+    ])
+      expect(appendQualification(denial, other)).toContain(other);
+    const total = 'Officials expect to spend 8 million dollars for the entire project.';
+    const scope =
+      'The 8 million dollar figure covers the whole project cost rather than specific component fees.';
+    expect(appendQualification(total, scope)).toBe(total);
+    expect(appendQualification(total, scope.replace('dollar', 'euro'))).toContain('euro');
+    expect(
+      appendQualification(total + ' Consultants received 2 million dollars.', scope),
+    ).toContain(scope);
+  });
+  it('groups an out-of-order practice example with the first lesson instead of repeating a jump', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.content_type = 'lesson';
+    draft.topics = [1, 2, 3, 1].map((evidence, index) => ({
+      ...draft.topics[0]!,
+      id: index + 1,
+      evidence: [evidence],
+      label: ['Verbs', 'Commuting', 'Dialogue', 'Practice'][index]!,
+      text:
+        index === 0
+          ? 'A short opening.'
+          : index === 3
+            ? 'A short example.'
+            : 'A detailed explanation of this part of the lesson.',
+    }));
+    const result = assembleFactCards(draft, sourceBlocks('word '.repeat(120)), undefined, true);
+    expect(result.points[0]?.body).toContain('A short opening. A short example.');
+    expect(new Set(result.pointOffsets).size).toBe(3);
+  });
+  it('keeps a named speaker separate from a title introduced in another clip', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'Former ABC host Jordan Lee criticized the decision.';
+    const blocks = sourceBlocks(
+      'Actor Jordan Lee criticized the decision. ' +
+        'context '.repeat(45) +
+        'Former ABC host Sam Cole agreed.',
+    );
+    expect(assembleFactCards(draft, blocks).points[0]?.body).toBe(
+      'Jordan Lee criticized the decision.',
+    );
+    expect(assembleFactCards(draft, sourceBlocks(draft.topics[0]!.text)).points[0]?.body).toBe(
+      draft.topics[0]!.text,
+    );
+  });
+  it('gives a dense worked example space for its caveats while keeping short lessons compact', () => {
+    const lesson = {
+      content_type: 'lesson',
+      coverage_groups: [{}],
+      topics: Array.from({ length: 5 }, () => ({ text: 'a substantive detail '.repeat(12) })),
+    };
+    expect(layoutParagraphCount(lesson, 3200)).toBe(4);
+    expect(layoutParagraphCount(lesson, 700)).toBe(3);
+    expect(
+      layoutParagraphCount(
+        { ...lesson, topics: lesson.topics.map(() => ({ text: 'A short example.' })) },
+        3200,
+      ),
+    ).toBe(3);
+  });
+  it('keeps a later expungement with the conviction, but distinguishes a pending request', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'Alex was convicted and received probation.';
+    const source =
+      'Alex received probation. A judge granted his request to have the conviction expunged.';
+    expect(() => assembleFactCards(draft, sourceBlocks(source))).toThrow('later expunged');
+    expect(() =>
+      assembleFactCards(draft, sourceBlocks(source.replace('granted', 'has not granted'))),
+    ).not.toThrow();
+    draft.topics[0]!.text += ' A judge later expunged the conviction.';
+    expect(() => assembleFactCards(draft, sourceBlocks(source))).not.toThrow();
+  });
+
+  it('rejects invented doubts but keeps a narrator’s own uncertainty', () => {
+    const draft = cards();
+    draft.qualifications[0]!.text = 'The traveler has no objective proof of the encounter.';
+    const line = 'The traveler meets a guide who tells them about the universe.';
+    expect(() => assembleFactCards(draft, sourceBlocks(line))).toThrow('unsupported judgment');
+    expect(() =>
+      assembleFactCards(draft, sourceBlocks(line + ' The traveler says there is no proof.')),
+    ).not.toThrow();
+  });
+
+  it('keeps the worked lesson ahead of a channel plug', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.content_type = 'lesson';
+    draft.topics.push({
+      ...draft.topics[0]!,
+      id: 4,
+      text: 'Download the free PDF from the link in the description.',
+    });
+    const blocks = sourceBlocks(
+      'If the number is odd, multiply by three and add one. Download the free PDF from the link in the description.',
+    );
+    expect(prepareFactSource(blocks).examples).toEqual([1]);
+    expect(
+      assembleFactCards(draft, blocks)
+        .points.map((p) => p.body)
+        .join(' '),
+    ).not.toContain('free PDF');
+  });
+
+  it('keeps both headlines when one roundup group contains distinct cards', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    draft.qualifications = [];
+    draft.coverage_groups = [1, 2, 3].map((id) => ({
+      id,
+      subject: 'Headline ' + id,
+      kind: 'story',
+    }));
+    draft.topics = ['Election results', 'Budget vote', 'Court ruling', 'Transit strike'].map(
+      (label, i) => ({
+        ...draft.topics[0]!,
+        id: i + 1,
+        coverage_group_id: Math.max(i, 1),
+        label,
+        text: label + ' prompted a response from the public.',
+      }),
+    );
+    expect(
+      assembleFactCards(
+        draft,
+        sourceBlocks('Election and budget news followed by court and transit updates.'),
+      ).points[0]?.label,
+    ).toBe('Election results, Budget vote');
+  });
+  it.each(['reveals', 'tells', 'told', 'assures', 'informed', 'advises'])(
+    'recognizes a speaker who %s someone something',
+    (verb) => {
+      const draft = cards();
+      draft.qualifications = [];
+      draft.topics[0]!.kind = 'attributed';
+      draft.topics[0]!.text = 'The guide ' + verb + ' the traveler the truth about their journey.';
+      expect(() =>
+        assembleFactCards(draft, sourceBlocks('The guide explains their journey.')),
+      ).not.toThrow();
+    },
+  );
+});
+
+describe('business reporting', () => {
+  it('keeps the recipient of a review distinct from the party submitting it', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'The government must submit development scenario reviews within three months.';
+    const decision = ' Premjers vēlas, lai izšķirtos līdz nākamā gada septembrim.';
+    const blocks = sourceBlocks('Izvērtējums valdībā jāiesniedz trīs mēnešu laikā.' + decision);
+    expect(assembleFactCards(draft, blocks).points[0]?.body).toContain('government must receive');
+    const other = sourceBlocks('Valdībai jāiesniedz izvērtējums trīs mēnešu laikā.' + decision);
+    expect(assembleFactCards(draft, other).points[0]?.body).toContain('government must submit');
+  });
+  it('distinguishes missing deadlines from contradictions in cited evidence', () => {
+    const blocks = sourceBlocks(
+      'Izvērtējums jāiesniedz trīs mēnešu laikā. Premjers vēlas, lai izšķirtos līdz nākamā gada septembrim.',
+    );
+    const prepared = prepareFactSource(blocks);
+    expect(prepared.schedule).toMatchObject({ period: 3, month: 'September' });
+    const correct =
+      'The review is due within three months. The prime minister wants a decision by next September.';
+    expect(decisionGaps(prepared, correct)).toEqual([]);
+    expect(decisionGaps(prepared, 'The review is due in 3 months.')).toHaveLength(1);
+    const draft = cards();
+    draft.qualifications = [];
+    for (const wrong of [
+      correct.replace('three', 'six'),
+      correct.replace('September', 'October'),
+    ]) {
+      draft.topics[0]!.text = wrong;
+      expect(decisionGaps(prepared, wrong)).toHaveLength(1);
+      expect(() => assembleFactCards(draft, blocks)).toThrow(/3 months.*September/);
+    }
+    draft.topics[0]!.text = correct.replace('three', '3');
+    expect(() => assembleFactCards(draft, blocks)).not.toThrow();
+  });
+
+  it('checks a different English schedule across a caption break without confusing unrelated dates', () => {
+    const blocks = sourceBlocks(
+      'Background '.repeat(34) +
+        'The review is due within four months. The mayor wants a decision by next June. ' +
+        'context '.repeat(65) +
+        'A different review takes eight months.',
+    );
+    const prepared = prepareFactSource(blocks);
+    expect(prepared.schedule).toEqual({ id: 1, end: 2, period: 4, month: 'June', next: true });
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'The mayor seeks a decision by next July.';
+    draft.topics[0]!.evidence = [2];
+    expect(() => assembleFactCards(draft, blocks)).toThrow(/4 months.*June/);
+    draft.topics[0]!.text = 'The mayor seeks a decision by June.';
+    draft.topics[2]!.text = 'A different review takes eight months.';
+    draft.topics[2]!.evidence = [3];
+    expect(assembleFactCards(draft, blocks).points[0]!.body).toContain('by next June.');
+  });
+
+  it('does not equate shareholder dissatisfaction with missing a target', () => {
+    const blocks = sourceBlocks(
+      'Owners were unhappy with results. Management says it exceeded all goals.',
+    );
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'Owners said the firm missed its targets.';
+    expect(() => assembleFactCards(draft, blocks)).toThrow('dissatisfaction');
+    draft.topics[0]!.text = 'The government criticized the company’s financial results.';
+    expect(() => assembleFactCards(draft, blocks)).toThrow('owners’ dissatisfaction');
+    const disputedResults = sourceBlocks(
+      'Īpašniekus neapmierināja finanšu rezultāti. Valdībā kritizēja paziņojumu par atlaišanu.',
+    );
+    expect(() => assembleFactCards(draft, disputedResults)).toThrow('owners’ dissatisfaction');
+    draft.topics[0]!.text = 'Owners said the firm missed its targets.';
+    const disputed = sourceBlocks(
+      'Owners were unhappy because the firm missed its targets. Management says it exceeded all goals.',
+    );
+    expect(() => assembleFactCards(draft, disputed)).not.toThrow();
+  });
+
+  it('asks for both the size of the gathering and the outcome only when supported', () => {
+    const first = 'About 350 residents gathered at the town meeting.';
+    const prepared = prepareFactSource(sourceBlocks(first + ' Their questions went unanswered.'));
+    expect(decisionGaps(prepared, first)).toHaveLength(1);
+    expect(decisionGaps(prepared, 'Residents left without answers.')).toHaveLength(1);
+    expect(decisionGaps(prepared, 'Roughly 350 residents left without answers.')).toEqual([]);
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text = '350 residents left without answers.';
+    expect(
+      assembleFactCards(draft, sourceBlocks(first + ' Their questions went unanswered.')).points[0]
+        ?.body,
+    ).toBe('About 350 residents left without answers.');
+    expect(
+      prepareFactSource(sourceBlocks(first + ' Officials explained the proposal.')).meeting,
+    ).toBeUndefined();
+  });
+  it('distinguishes criticism for a quoted claim from an unattributed assertion', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.kind = 'attributed';
+    const evidence = sourceBlocks('Sam claimed the project was viable. Others disagreed.');
+    draft.topics[0]!.text = 'Sam faced public criticism for claiming the project was viable.';
+    expect(() => assembleFactCards(draft, evidence)).not.toThrow();
+    draft.topics[0]!.text = 'Sam faced public criticism. The project was viable.';
+    expect(() => assembleFactCards(draft, evidence)).toThrow(/attribution/);
+    const remarks = sourceBlocks('Sam mocked the project as a waste of time.');
+    draft.topics[0]!.text = 'Sam mocked the project as a waste of time.';
+    expect(() => assembleFactCards(draft, remarks)).not.toThrow();
+    draft.topics[0]!.text = 'Sam mocked the project. It was a waste of time.';
+    expect(() => assembleFactCards(draft, remarks)).toThrow(/attribution/);
+    draft.topics[0]!.text = 'Sam states the project was created for teachers.';
+    expect(() => assembleFactCards(draft, sourceBlocks(draft.topics[0]!.text))).not.toThrow();
+  });
+
+  it('drops only the redundant fee caveat for the same hire', () => {
+    const body = 'The cabinet hired new consultants, though their costs remain undisclosed.';
+    const fee = 'The price for the new consultants was not disclosed.';
+    expect(appendQualification(body, fee)).toBe(body);
+    const hiring = 'The minister did not disclose the cost of hiring new consultants.';
+    expect(
+      appendQualification(
+        hiring,
+        'The projected cost for these new consultants remains undisclosed.',
+      ),
+    ).toBe(hiring);
+    for (const other of [
+      fee.replace('new', 'previous'),
+      fee.replace('consultants', 'contractors'),
+      fee.replace('.', ' until May.'),
+    ])
+      expect(appendQualification(body, other)).toContain(other);
+  });
+
+  it('separates stories with room to spare and keeps both merger views together', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    draft.coverage_groups.push({ id: 2, subject: 'Business plans', kind: 'story' });
+    draft.qualifications = [];
+    const labels = [
+      'Staff concerns',
+      'Board response',
+      'Performance dispute',
+      'Merger options',
+      'Merger conditions',
+      'Project costs',
+      'Consultant fees',
+      'Deadlines',
+    ];
+    draft.topics = labels.map((label, i) => ({
+      ...draft.topics[0]!,
+      id: i + 1,
+      label,
+      coverage_group_id: i < 3 ? 1 : 2,
+      text:
+        label +
+        ' are discussed in the announcement. ' +
+        'Some further details were discussed. '.repeat(i === 1 ? 4 : 2),
+    }));
+    const result = assembleFactCards(
+      draft,
+      sourceBlocks('Original reporting and fuller context. '.repeat(180)),
+    );
+    expect(result.points).toHaveLength(5);
+    expect(result.points.every((p) => !p.label.includes(','))).toBe(true);
+    expect(
+      result.points.some(
+        (p) => p.body.includes('Merger options') && p.body.includes('Merger conditions'),
+      ),
+    ).toBe(true);
+  });
+
+  it('only accepts tentative merger language with supporting evidence', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.kind = 'attributed';
+    draft.topics[0]!.text = 'One proposal would merge both companies under a single owner.';
+    const evidence = sourceBlocks('Abi uzņēmumi ir jāapvieno. Sarunas turpinās.');
+    expect(() => assembleFactCards(draft, evidence)).not.toThrow();
+    expect(() => assembleFactCards(draft, sourceBlocks('Negotiations continue.'))).toThrow(
+      /attribution/,
+    );
+    draft.topics[0]!.text = 'The merger will definitely happen.';
+    expect(() => assembleFactCards(draft, evidence)).toThrow(/attribution/);
+  });
+
+  it('uses one clean heading for related cards even when both labels would fit', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    const labels = [
+      'Staff concerns',
+      'Government noninterference',
+      'Government negotiations',
+      'Next steps',
+    ];
+    draft.topics = labels.map((label, i) => ({
+      ...draft.topics[0]!,
+      id: i + 1,
+      label,
+      text:
+        i === 0 || i === 3
+          ? 'A longer item with enough relevant factual context.'
+          : 'A short update.',
+    }));
+    const result = assembleFactCards(
+      draft,
+      sourceBlocks(draft.topics.map((t) => t.text).join(' ')),
+    );
+    expect(result.points.map((p) => p.label)).toEqual([labels[0], labels[1], labels[3]]);
+  });
+  const report =
+    'Abi uzņēmumi ir jāapvieno. Līdzšinējais process kopumā izmaksāšot 3,1 miljonuiro. Tomēr arī jaunajai grupai piesaistīs konsultantu. Uzņēmums mērķus pārsniedzis. Izvērtējums jāiesniedz trīs mēnešu laikā.';
+  it('distinguishes alternatives, aggregate amounts, contested results and deadlines', () => {
+    const prepared = prepareFactSource(sourceBlocks(report));
+    expect(prepared.totals).toEqual([{ id: 1, amount: '3.1 million' }]);
+    expect(prepared.decisions.join(' ')).toMatch(
+      /control the merged.*component fees.*consultants.*who criticized the results.*deadline/,
+    );
+  });
+
+  it('does not turn unrelated figures in a lesson into business reporting', () => {
+    const prepared = prepareFactSource(
+      sourceBlocks('Overall, merge two arrays within three months of starting the course.'),
+    );
+    expect(prepared.decisions).toEqual([]);
+  });
+
+  it('distinguishes an anonymous proposal from a statement by an investor who declined comment', () => {
+    const blocks = sourceBlocks(
+      'Investora pārstāvji komentārus sniegt atteicās. Mēs vēlamies apvienot uzņēmumus.',
+    );
+    const draft = cards();
+    draft.topics[0]!.text = 'Unnamed investors interested in LMT proposed merging the companies.';
+    expect(() => assembleFactCards(draft, blocks)).toThrow(/investor who declined comment/);
+    const earlier = sourceBlocks(
+      'The investor proposed a merger last week. The investor declined to comment today.',
+    );
+    expect(() => assembleFactCards(draft, earlier)).not.toThrow();
+    draft.topics[0]!.text = 'One proposal would merge the companies.';
+    expect(() => assembleFactCards(draft, blocks)).not.toThrow();
+    const split = sourceBlocks(
+      'The investor declined to comment. ' +
+        'context '.repeat(35) +
+        'Either the state or we would control the merged company.',
+    );
+    draft.topics[0]!.evidence = [2];
+    draft.topics[0]!.text = 'The state or a private investor would control the merged company.';
+    expect(assembleFactCards(draft, split).points[0]?.body).toBe(
+      'The state or the other party would control the merged company.',
+    );
+    draft.topics[0]!.text = 'The panel will discuss a merger, aiming for state or private control.';
+    expect(assembleFactCards(draft, split).points[0]?.body).toBe(
+      'The panel will discuss a merger. One proposal would give control to either the state or the other party.',
+    );
+    draft.topics[0]!.text = 'A deal would result in the state or Acme gaining control.';
+    expect(assembleFactCards(draft, split).points[0]?.body).toContain(
+      'the state or the other party gaining control',
+    );
+    draft.topics[0]!.text =
+      'An unidentified investor proposed merging both firms, asserting that control should shift to the state or the other party.';
+    expect(assembleFactCards(draft, split).points[0]?.body).toBe(
+      'One proposal would merge both firms. Under that proposal, control should shift to the state or the other party.',
+    );
+    draft.topics[0]!.text =
+      'An undisclosed investor proposed merging both firms, seeking government or investor control of the merged entity.';
+    expect(assembleFactCards(draft, split).points[0]?.body).toBe(
+      'One proposal would merge both firms, with either the state or the other party in control.',
+    );
+    draft.topics[0]!.text = 'Investors will gain majority control.';
+    expect(() => assembleFactCards(draft, split)).toThrow(/controlling investor/);
+  });
+
+  it('keeps related facts and jumps together without splicing headings', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    const sections = [
+      [
+        'Leadership changes',
+        'Staff asked the prime minister why two executives lost their jobs and whether either of them could return to the board.',
+      ],
+      [
+        'Leadership changes',
+        'The owners cited weak financial performance while the company said it beat the targets its owners had set.',
+      ],
+      [
+        'Merger proposal',
+        'The companies could merge under one controlling owner. Negotiators are still considering the available options.',
+      ],
+      [
+        'Consultant costs',
+        'The previous process was expected to cost three million euros in total. The prime minister criticized the consulting bill.',
+      ],
+      [
+        'Consultant costs',
+        'The new working group will also use a consultant. It has not disclosed the fee.',
+      ],
+      [
+        'Decision timeline',
+        'The group must submit its analysis within three months. The prime minister wants a decision by next September.',
+      ],
+    ] as const;
+    draft.topics = sections.map(([label, text], index) => ({
+      id: index + 1,
+      coverage_group_id: 1,
+      label,
+      text,
+      kind: 'event',
+      evidence: [1 + index * 4],
+    }));
+    const blocks = sourceBlocks(
+      sections
+        .map(([, text]) => text + ' ' + 'context '.repeat(160 - text.split(' ').length))
+        .join(' '),
+    );
+    const result = assembleFactCards(draft, blocks, undefined, true);
+    expect(result.points.map((p) => p.label)).toEqual([
+      'Leadership changes',
+      'Merger proposal',
+      'Consultant costs',
+      'Decision timeline',
+    ]);
+    expect(result.points[0]?.body).toContain('beat the targets');
+    expect(result.points[2]?.body).toContain('not disclosed');
+    expect(result.pointOffsets).toEqual([...result.pointOffsets!].sort((a, b) => a - b));
+  });
+  it.each([
+    'Consultant costs totaling 3.1 million euros were criticized.',
+    'Consultants were paid 3.1 million euros.',
+    'Consultancy fees totaled 3.1 million euros.',
+    'Consultancy fees totalled €3.1m.',
+    'The administration paid the consultants €3,1 million.',
+    'The government paid €3.1 million to consultants.',
+    'The administration paid €3.1 million in consultancy fees.',
+    'The consultant costs of 3.1 million euros were criticized.',
+  ])('flags unsupported scope for repair: %s', (claim) => {
+    const draft = cards();
+    draft.topics[0]!.text = claim;
+    expect(() => assembleFactCards(draft, sourceBlocks(report))).toThrow(
+      /total for the whole process/,
+    );
+  });
+  it('preserves the distinction between an estimate and an actual cost', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'Previous project costs reached €3.1 million.';
+    expect(assembleFactCards(draft, sourceBlocks(report)).points[0]?.body).toBe(
+      'Previous project costs were estimated at €3.1 million.',
+    );
+    expect(
+      assembleFactCards(draft, sourceBlocks('The whole project cost €3.1 million.')).points[0]
+        ?.body,
+    ).toBe(draft.topics[0]!.text);
+  });
+  it('keeps a forecast when a compressed total sounds like a completed expense', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'The buyout cost 3.1 million euros for the entire project.';
+    expect(assembleFactCards(draft, sourceBlocks(report)).points[0]!.body).toContain(
+      'cost an estimated 3.1 million euros',
+    );
+  });
+  it('keeps the recommended topic but drops a guess about visuals', () => {
+    const draft = cards();
+    draft.reason =
+      'Skim the ownership proposals and deadlines, but skip the repeated reaction shots.';
+    expect(assembleFactCards(draft, sourceBlocks(source)).reason).toBe(
+      'Skim the ownership proposals and deadlines.',
+    );
+  });
+  it('retains the forecast for a total even when followed by a separate fee', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'The project cost 3.1 million euros total, while the panel will hire consultants.';
+    expect(assembleFactCards(draft, sourceBlocks(report)).points[0]!.body).toContain(
+      'cost an estimated 3.1 million euros total,',
+    );
+  });
+  it('keeps the correct total and a separate cost without matching a numeric suffix', () => {
+    const draft = cards();
+    draft.topics[0]!.text =
+      'The whole process cost €3.1 million. Consultant fees for another deal were €13.1 million.';
+    expect(assembleFactCards(draft, sourceBlocks(report)).points[0]!.body).toBe(
+      draft.topics[0]!.text,
+    );
+    expect(prepareFactSource(sourceBlocks('The whole project cost £12 million.')).totals).toEqual([
+      { id: 1, amount: '12 million' },
+    ]);
+    expect(
+      prepareFactSource(sourceBlocks('Consulting fees alone cost £12 million.')).totals,
+    ).toEqual([]);
+  });
 });

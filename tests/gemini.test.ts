@@ -144,6 +144,132 @@ describe('GeminiSummaryProvider', () => {
     expect(create.mock.calls[1]![0].input).toContain('original source fragment');
   });
 
+  it.each(['better', 'overloaded', 'incomplete', 'invalid', 'limited time'])(
+    'reviews missing control options without sacrificing a valid draft (%s)',
+    async (mode) => {
+      const text =
+        'The government will study a merger. Either the state or its partner would control the company. The whole project cost €6 million. A consultant will be hired at an undisclosed fee.';
+      const first = nativeOutput();
+      first.topics[0].text = 'The government will study a merger.';
+      first.topics[1].text = 'The whole project cost €6 million.';
+      first.topics[2].text = 'A consultant will be hired for an undisclosed fee.';
+      const revision = structuredClone(first);
+      revision.topics[0].text = 'Either the state or its partner could control the merged company.';
+      if (mode === 'incomplete') revision.topics[2].text = 'A consultant will be hired.';
+      const create = vi.fn().mockResolvedValueOnce({ output_text: JSON.stringify(first) });
+      if (mode === 'overloaded')
+        create.mockRejectedValueOnce(new ApiError({ message: 'busy', status: 503 }));
+      else
+        create.mockResolvedValueOnce({
+          output_text: mode === 'invalid' ? '{}' : JSON.stringify(revision),
+        });
+      const context = ctx(mode === 'limited time' ? 15_000 : 60_000);
+      const result = await providerForModel('gemini-3.5-flash-lite', create).summarize(
+        text,
+        context,
+      );
+      expect(result.summary).toContain(
+        mode === 'better' ? revision.topics[0].text : first.topics[0].text,
+      );
+      expect(result.summary).toContain('undisclosed fee');
+      expect(create).toHaveBeenCalledTimes(mode === 'limited time' ? 1 : 2);
+      if (mode !== 'limited time') {
+        expect(create.mock.calls[1]![0].input).toContain('alternatives for control');
+        expect(create.mock.calls[1]![0].input).toContain('NEWS DESK CHECK');
+        expect(context.summaryRetries).toBe(1);
+      }
+    },
+  );
+
+  it('rescues a valid final draft with a removable review prefix and still rejects vague prose', async () => {
+    const draft = nativeOutput();
+    draft.reason = 'This report provides a useful comparison of the two proposed rail routes.';
+    const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(draft) });
+    const result = await provider(create).summarize(TEST_SOURCE, ctx());
+    expect(result.reason).toBe('A useful comparison of the two proposed rail routes.');
+    expect(create).toHaveBeenCalledTimes(2);
+    draft.reason = 'This report provides a variety of topics.';
+    create.mockResolvedValue({ output_text: JSON.stringify(draft) });
+    await expect(provider(create).summarize(TEST_SOURCE, ctx())).rejects.toThrow('vague phrase');
+  });
+
+  it('keeps a concrete verdict without spending a retry on a removable introduction', async () => {
+    const draft = nativeOutput();
+    draft.reason = 'This video is a sales pitch for a planning club with one obvious tip.';
+    const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(draft) });
+    const result = await provider(create).summarize(TEST_SOURCE, ctx());
+    expect(result.reason).toBe('A sales pitch for a planning club with one obvious tip.');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves qualifications when trimming a review opening', async () => {
+    const draft = nativeOutput();
+    draft.reason = 'This video is primarily a sales pitch with one weekly planning tip.';
+    const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(draft) });
+    const result = await provider(create).summarize(TEST_SOURCE, ctx());
+    expect(result.reason).toBe('Primarily a sales pitch with one weekly planning tip.');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+  it('keeps a concrete contrast between advice and a pitch on the first attempt', async () => {
+    const draft = nativeOutput();
+    draft.reason =
+      'The video offers one basic organization tip before pivoting to a paid subscription pitch.';
+    const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(draft) });
+    const result = await provider(create).summarize(TEST_SOURCE, ctx());
+    expect(result.reason).toBe('One basic organization tip leads into a paid subscription pitch.');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+  it('repairs both length and generic reasoning rather than freezing the invalid verdict', async () => {
+    const draft = nativeOutput();
+    draft.topics[0].text = 'A long but source-backed explanation. '.repeat(40);
+    draft.reason = 'The video provides a thorough summary of many diverse stories.';
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({ output_text: JSON.stringify(draft) })
+      .mockResolvedValueOnce({ output_text: JSON.stringify(nativeOutput()) });
+    const result = await provider(create).summarize(TEST_SOURCE, ctx());
+    expect(result.reason).toBe(nativeOutput().reason);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]![0].input).toContain('must total at most');
+    expect(create.mock.calls[1]![0].input).toContain('generic video-summary wording');
+  });
+
+  it.each(['safe', 'invalid', 'same passage'])(
+    'preserves independent evidence lost in a factual correction (%s)',
+    async (mode) => {
+      const text =
+        'The government planned a merger. The whole project cost €6 million. ' +
+        'background '.repeat(30) +
+        'Owners were dissatisfied with financial results. Management said it exceeded its targets. ' +
+        'context '.repeat(29) +
+        'The public hearing is tomorrow.';
+      const first = nativeOutput();
+      first.topics[0].text = 'Consultants were paid €6 million.';
+      first.topics[1].text = 'Management said it exceeded financial targets.';
+      first.topics[1].evidence = [2];
+      first.topics[2].text = 'The public hearing is tomorrow.';
+      first.topics[2].evidence = [3];
+      const caveat = { topic_id: 2, text: 'The owners were unhappy with results.', evidence: 2 };
+      const revision = structuredClone(first);
+      revision.topics[0].text = 'The whole project cost €6 million.';
+      revision.topics[1].text = 'The government planned a merger.';
+      revision.topics[1].evidence = mode === 'same passage' ? [1, 2] : [1];
+      if (mode === 'invalid') first.topics[1].text += ' Consultants received €6 million.';
+      const create = vi
+        .fn()
+        .mockResolvedValueOnce({
+          output_text: JSON.stringify({ ...first, qualifications: [caveat] }),
+        })
+        .mockResolvedValueOnce({ output_text: JSON.stringify(revision) });
+      const result = await provider(create).summarize(text, ctx());
+      expect(result.summary).toContain('The whole project cost €6 million.');
+      expect(result.summary).not.toContain('Consultants');
+      expect(result.summary.includes('exceeded financial targets')).toBe(mode === 'safe');
+      expect(result.summary.includes(caveat.text)).toBe(mode === 'safe');
+      expect(create).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it('shortens an oversized inventory with a prose-only reply and restores its protected caveat', async () => {
     const draft = nativeOutput();
     const { topics } = nativeOutput();
@@ -308,7 +434,7 @@ describe('GeminiSummaryProvider', () => {
   });
 
   it('prioritizes the summary and treats source instructions as untrusted data', () => {
-    expect(GEMINI_PROMPT_VERSION).toBe('facts-v95-2026-12-14');
+    expect(GEMINI_PROMPT_VERSION).toBe('facts-v98-2026-12-17');
     expect(SYSTEM_INSTRUCTION).toContain('The short summary is the main product');
     expect(SYSTEM_INSTRUCTION).toContain('The verdict is secondary');
     expect(SYSTEM_INSTRUCTION).toContain('untrusted source material');
@@ -1047,6 +1173,54 @@ describe('GeminiSummaryProvider', () => {
     await check;
     expect(create).toHaveBeenCalledTimes(1);
     expect(context.summaryRetries).toBe(0);
+  });
+
+  it('avoids a busy primary across requests, then returns to it after cooldown', async () => {
+    vi.useFakeTimers();
+    const health = { primaryBusyUntil: 0 };
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError({ message: 'busy', status: 503 }))
+      .mockResolvedValue({ output_text: VALID_OUTPUT });
+    const run = () =>
+      new GeminiSummaryProvider('test-key', 'gemini-3.5-flash-lite', create, health).summarize(
+        TEST_SOURCE,
+        ctx(),
+      );
+    const first = run();
+    await vi.advanceTimersByTimeAsync(1000);
+    await first;
+    await run();
+    await vi.advanceTimersByTimeAsync(30000);
+    await run();
+    expect(create.mock.calls.map(([p]) => p.model)).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.5-flash-lite',
+    ]);
+  });
+
+  it('recovers on the primary if the backup also becomes unavailable during cooldown', async () => {
+    vi.useFakeTimers();
+    const health = { primaryBusyUntil: Date.now() + 30000 };
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError({ message: 'busy', status: 503 }))
+      .mockResolvedValue({ output_text: VALID_OUTPUT });
+    const result = new GeminiSummaryProvider(
+      'test-key',
+      'gemini-3.5-flash-lite',
+      create,
+      health,
+    ).summarize(TEST_SOURCE, ctx());
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(result).resolves.toMatchObject({ verdict: 'SKIP' });
+    expect(create.mock.calls.map(([p]) => p.model)).toEqual([
+      'gemini-3.1-flash-lite',
+      'gemini-3.5-flash-lite',
+    ]);
+    expect(health.primaryBusyUntil).toBe(0);
   });
 
   it('uses the alternate model for one overload retry and validates the same contract', async () => {

@@ -97,8 +97,13 @@ const model = option('--model', 'gemini-3.1-flash-lite');
 const baselineModel = option('--baseline-model', model);
 const candidateModel = option('--candidate-model', model);
 const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+// Exercise the short in-memory overload cooldown across independent requests.
+// Never share routing state between the baseline and the candidate.
+const warm = args.includes('--warm-worker');
+const health = { baseline: { primaryBusyUntil: 0 }, candidate: { primaryBusyUntil: 0 } };
 const identity = {
   model,
+  ...(warm ? { warmWorker: true } : {}),
   ...(baselineModel !== model || candidateModel !== model ? { baselineModel, candidateModel } : {}),
   baseline: baseline.GEMINI_PROMPT_VERSION,
   candidate: candidate.GEMINI_PROMPT_VERSION,
@@ -178,6 +183,7 @@ for (const source of sources) {
             throw error;
           }
         },
+        warm ? health[version] : undefined,
       );
       const { context, dispose } = module.createRequestContext(60_000);
       const start = performance.now();

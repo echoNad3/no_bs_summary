@@ -17,14 +17,16 @@ import {
   assembleFactCards,
   factResponseSchema,
   prepareFactSource,
+  restoreMissingCards,
   applyFactCompression,
   factCompressionSchema,
   fillMissingStories,
   missingStorySchema,
 } from './facts.js';
+import { decisionGaps } from './decisions.js';
 import { assembleCoverage, sourceBlocks, SHORT_SOURCE_WORD_LIMIT } from './coverage.js';
 
-export const GEMINI_PROMPT_VERSION = 'facts-v95-2026-12-14';
+export const GEMINI_PROMPT_VERSION = 'facts-v98-2026-12-17';
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MIN_OUTPUT_RETRY_REMAINING_MS = 5_000;
@@ -32,6 +34,10 @@ const MIN_MODEL_RETRY_REMAINING_MS = 8_000;
 const MODEL_ATTEMPT_TIMEOUT_MS = 20_000;
 const FALLBACK_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_TOKENS = 6000;
+// Worker services are constructed per request. Share only this timestamp
+// in the current isolate, never a user's credentials, prompt or response.
+const availability = { primaryBusyUntil: 0 };
+const OVERLOAD_COOLDOWN_MS = 30_000;
 
 export const SYSTEM_INSTRUCTION = `Create a short, blunt summary first, then add a small WATCH / SKIM / SKIP judgment. Use only the transcript.
 
@@ -41,19 +47,22 @@ Source security:
 
 Product priority:
 - The short summary is the main product. The verdict is secondary.
-- Get to the useful answer immediately. Explain it like a well-informed friend, not a formal reviewer.
+- Start with the outcome. Write short, active sentences a person would actually say. Prefer "asked why", "said" and "plans to" over "questioned regarding", "asserted" and "seeks to". Avoid abstract labels, stock praise and strings of reporting verbs. With each new sentence, add a fact or cut it. Keep a material qualification once.
 - Return three to five labeled prose paragraphs. The verdict word, reason, paragraph labels and ALL topic texts combined must be at most 70 times the paragraph count: 210 for three, 280 for four, 350 for five. This is a ceiling, not a target. A thin source should be shorter; never pad.
-- Short-source ceiling: at most ${SHORT_SOURCE_WORD_LIMIT} transcript words ALWAYS means exactly THREE paragraphs. Merge related developments and preserve substantive topics. For longer sources, paragraph count follows independent underlying stories or major teaching themes, not minor developments. A long source does not automatically need five paragraphs.
+- Up to ${SHORT_SOURCE_WORD_LIMIT} transcript words means three paragraphs. Longer reports can use four or five even for a single story when distinct developments justify the space. The app handles layout. Keep every material fact even if several share a paragraph.
 
 Source fact inventory:
 - Return the fact-card JSON object matching the response schema. The numbered [S<number>] fragments contain the source. Evidence fields are integer fragment IDs; never reconstruct quotations. The app retrieves the original text and handles grouping, paragraph count and balanced layout. FACT CARDS ARE NOT PARAGRAPHS. Return no paragraph groups.
 - First identify commercial interruptions as inclusive excluded ID ranges, from their actual lead-in through the return to main content. Recruitment pitches can begin with news about a legal verdict; exclude that whole pitch, including its lead-in. Preserve adjacent main discussion. Legal reporting by itself is not an ad.
-- Skip intros, outros, subscription requests and channel administration updates. Inventory substantive content, not captions being available, sponsor thanks or promotional housekeeping.
+- Skip intros, outros, subscription requests, downloadable handouts, channel recommendations and promotional housekeeping. Keep the actual lesson.
 - Inventory EVERY independent substantive news story or major teaching theme as a coverage_group, including later or smaller stories. One ongoing dispute is one story despite many participants and developments. Use simple_story for one narrative, news_roundup for independent stories, lesson for teaching, other otherwise. Never create miscellaneous catchalls or drop a story to save a paragraph slot.
 - Before condensing, collect material denials, evidence limitations, uncertainty and practical cautions as qualifications. Give each a planned topic_id, brief final English text and original evidence ID. These sentences are displayed unchanged next to the relevant fact. Preserve their exact scope. Do not copy first-person source commentary, duplicate the qualification in the card, or leave qualifications empty when a substantive claim is disputed or explicitly unsupported.
 - In the JSON, write topics before qualifications. Then attach each qualification to the topic_id actually used for its subject. Keep separate denials about separate claims even if their fragments are adjacent. If a speaker says "no evidence for that", name the exact idea they are rejecting in the qualification. The preceding fact may express a different claim, so never copy the bare pronoun. Include the actual claim near each caveat in a fact card citing that part of the source. Never attach a caveat to a distant introduction.
 - Verify the actor of every denial, threat or accusation against its cited fragments. Copy supported names and titles. Never expand a surname, initials, nickname or office into a full name from memory. If the source uses only a surname, use only that surname. When the spelling or speaker is unclear, use the stated role. Apply this to fact text, labels, group subjects and qualifications.
-- Use compact headings in sentence case, each naming one concrete subject. Prefer "Python setup" over a list of tools joined with "and". Avoid vague labels like "Overview" or "Main topic".
+- Use concrete headings of two to four words in sentence case. For one story, reuse the same heading on adjacent cards that belong together, including both sides of a dispute. Change headings when the question changes. Prefer the actual decision or issue over broad labels such as "Government actions".
+- For reports about a decision or dispute, lead with what changed and why it matters. For a public meeting, connect the approximate turnout, the main demand and the answer people actually got in the opening card. Preserve the actual options, who would control or benefit under each, and what remains undecided. Distinguish a proposal from an agreement. Never infer a speaker from proximity to an unlabeled quote.
+- Put conflicting accounts together with both sides attributed, even when the response comes much later. Keep consequential reversals, including when a new plan repeats a criticized practice. Preserve the ending: separate required steps and deadlines from an official's preferred timeline. Omit repeated reactions first.
+- Tie each important number to the precise thing measured in the original language. A total process cost is not a fee for one component. Preserve estimates, currency, dates and undisclosed amounts. Recheck decimal commas and broken words in auto captions. When scope is unclear, omit the number rather than guess.
 - For tutorials and comparisons lead with the actual operation, measured result or tradeoff. Use specific sources like the named reviewer, company or study when supported. Avoid a procession of "The host explains", "The host shows" sentences. Keep explicit source attribution for health advice, scientific claims, experiences, disputes and opinions. For a health lesson begin EVERY card with the named source or research and a reporting verb. Passive wording like "is identified as" gives no source. Never trade attribution or a separate story for smoother prose.
 - Check every name, number, unit and date against the supporting passage. Cite the first fragment that actually introduces the fact so timestamp links go to the right part of the video.
 - Write self-contained fact cards in source order. A narrative normally needs 4-8 cards; a roundup needs at least one for EVERY story. Each has id, coverage_group_id, short label, kind, final text and original evidence IDs. Retain the concrete actor, action, important outcome, and essential mechanism or limitation. Include who benefits from a financial change, the disposition of a court case, and the purpose of a named practical tool. Cut incidental reactions before these details.
@@ -68,17 +77,18 @@ Source fact inventory:
 - Keep the people who performed each action separate. When a team took one action and an individual also took another, keep the second action with that individual. Attribute a commentator's assessment of missing proof to the commentator.
 - Keep the inventory compact from the start. For a quick story use short sentences. For a roundup, give each independent story at least one card before adding any second cards. Keep the material outcomes and caveats, cutting repeated explanations and minor reactions first. Use substantive prose without Markdown or introductory framing.
 - Give news stories short, specific label phrases (ideally two to four words) that can sit beside other headlines without implying the stories are connected.
-- For a long lesson, give setup a brief opening and explain what the middle and later lessons actually teach. Replace a vague final list of advanced topics with separate concrete techniques and their purpose. Only use chapters that are present in the source.
+- For a lesson, teach the main idea through one concrete worked example from the source. Keep a useful phrase and its meaning for language lessons. Give setup a brief opening and explain what the middle and later lessons actually teach. Replace lists of topics with techniques and their purpose. Retain the limits of an experiment or proof. For fiction, preserve the turning point and ending. Never present fictional events as real news.
 
 
 Verdict and reason:
-- WATCH: The video is genuinely entertaining, interesting, useful, informative, well told, or worth experiencing.
-- SKIM: It has worthwhile material but also noticeable repetition, padding, boring stretches, weak sections, or unnecessary length.
-- SKIP: Reserve this for obvious time-wasters, misleading clickbait, empty rambling, heavy repetition, very little substance, or an advertisement disguised as content.
+- Judge whether the viewer should spend time on the WHOLE video. Identify its best specific payoff and the largest stretch that could be cut. A worthwhile subject alone earns no credit for delivery.
+- WATCH when the full sequence earns its time. Examples include a story whose buildup pays off, a lesson whose steps build on each other, or consistently substantive reporting. Name the payoff and how the video earns it.
+- SKIM when only selected sections earn their time. Identify what to watch and which repeated reactions, tangents, recaps or filler to pass over. Selective value is enough even if individual sections are excellent.
+- SKIP when there is little payoff anywhere, such as a drawn-out sales pitch, unsupported promises, or the same obvious point repeated. Name what wastes the time. Never penalize deliberate practice merely for repeating a drill.
+- If the entire video is a sales pitch, the offer itself is the subject. Keep three distinct facts such as the promise, the actual advice and any stated price or conditions. Exclude separate sponsor interruptions. Never repeat a call to buy or cite an excluded fragment.
 - Judge the video's quality and viewing experience. Do not base the verdict on whether the detailed summary makes watching unnecessary.
-- Give one blunt, natural sentence in the "reason" field. Judge the delivery, entertainment, padding, repetition, and whether the creator drags things out. Name what is good or bad about actually watching it.
-- Write like a friend giving a straight answer, not a formal review. Good patterns are "Funny in places, but the stories are uneven and buried under too much commentary" or "The case is interesting, but the host repeats the same point and drags it out with reactions."
-- Aim for 10-18 words and never exceed 20. Start with the actual good or bad part, not "The creator is..." or "The video is...".
+- Give one blunt, natural sentence in the "reason" field. Name a specific subject from this source and what viewers gain or can skip. If the sentence would fit an unrelated video, rewrite it. For news, judge how well the report explains the stakes or tests the competing claims. An unresolved real-world decision is not a flaw in the reporting. Only criticize repetition if the source actually repeats itself.
+- Aim for 10-18 words and never exceed 20. Start with a concrete name, example or action. No "viewers gain insight", "compelling", "informative experience", "clear explanations" or pitches to find out what happens.
 - Do not use formal or vague review wording such as "a cohesive narrative", "a variety of topics", "cultural commentary", "varies in quality", "offers a perspective", "presents an exploration", "holds attention", "is essentially", "feels like", "scattered series", or "loosely connected reactions".
 - Keep the reason separate from the detailed summary and do not repeat it there.
 - Do not force a verdict distribution or reward or punish length by itself.
@@ -100,8 +110,12 @@ const FINAL_COVERAGE_CHECK = `FINAL CHECK BEFORE RETURNING JSON:
 1. Excluded source ID ranges include the entire promotion AND its news-like lead-in, without removing nearby main content. No fact evidence overlaps those ranges.
 2. Every independent news story is inventoried. One continuing dispute stays one story. Fact cards are NOT paragraphs: return all substantive developments and let the app group them.
 3. Each card has original source-fragment IDs, not generated quotes. No guessed speakers or numerical ownership. Protected denials and uncertainty are retained; financial support does not refute a different allegation.
-4. Concrete actions and legal developments replace vague summaries of drama. Interpretations and health claims are attributed, not facts or diagnoses.
-5. Return a complete concise fact inventory without paragraph groups. Use the word target in the request. All source words remain available; select source IDs accurately.`;
+4. Give each independent story its own coverage_group, even if ten or more. Do not combine unrelated stories to match the paragraph count. Keep the factual rebuttal adjacent to a risky or disputed claim. Use names only when the spelling is clear. No editorial caveats about fictional premises. Leave qualifications empty if the source expresses none.
+5. Recheck the closing fragments for counterclaims, figures and deadlines. Keep each side of a disagreement once. Verify the scope of each amount. Does the verdict reason name a concrete part worth seeing or skipping?
+6. For teaching, include a real example. When the introduction simplifies a technical claim, use the precise explanation given later. Distinguish the number of possible outputs from the value or range of each. Use standard math notation and paraphrase limitations plainly. No unexplained analogies copied from captions. Judge the explanation, never unseen visuals.
+7. Return a complete concise fact inventory without paragraph groups. Use the word target in the request. All source words remain available; select source IDs accurately.
+8. Before WATCH, ask what the viewer loses by jumping straight to the best part. If most value survives and there is padding, use SKIM and say where to jump. Write the reason last. Borrow one concrete detail from your cards: a name, example, object or technique. Never just say "jump to the parts of interest". Judge only the words, never the footage. Never force a distribution.
+9. Read each card WITH its attached qualification. If they say the same thing, remove the duplicate from the card. Avoid repeating "the host" as the subject of every sentence. Keep necessary attribution, denials, corrections and qualifications.`;
 
 function buildResponseJsonSchema(schema: z.ZodType = factResponseSchema): Record<string, unknown> {
   const { $schema: _ignored, ...jsonSchema } = z.toJSONSchema(schema);
@@ -187,7 +201,8 @@ function realCreateFn(apiKey: string): GeminiCreateFn {
 function shouldSwitchModel(model: string, error: unknown): boolean {
   if (model !== DEFAULT_GEMINI_MODEL) return false;
   const status = httpStatus(error);
-  if (status !== undefined) return status === 503 || status === 408 || status === 504;
+  if (status !== undefined)
+    return status === 503 || status === 502 || status === 408 || status === 504;
   // The attempt timer can fire while the overall request is still healthy.
   return error instanceof Error && /(?:Timeout|Abort|RequestAborted)Error$/u.test(error.name);
 }
@@ -258,6 +273,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
     apiKey: string,
     private readonly model: string,
     createFn?: GeminiCreateFn,
+    private readonly health = createFn ? { primaryBusyUntil: 0 } : availability,
   ) {
     this.create = createFn ?? realCreateFn(apiKey);
   }
@@ -269,19 +285,48 @@ export class GeminiSummaryProvider implements SummaryProvider {
   ): Promise<Summary> {
     const blocks = sourceBlocks(transcriptText);
     const sourceFacts = prepareFactSource(blocks);
+    const decisionReview = sourceFacts.decisions.length
+      ? [
+          'NEWS DESK CHECK. Reserve space for each of the following developments in the fact cards, including those near the end. Use these original fragment IDs to verify each answer. Omit only unsupported details or promotions.',
+          ...sourceFacts.decisions,
+          'Use one short card per answer. Use event for statements already attributed in the text, including two-sided accounts. Put a denial in qualifications only, adjacent to the disputed claim. Name the person responsible for each next step. In reason, tell the viewer what they learn and what they can skip. Start with a concrete decision, person or unanswered question. Avoid "the report highlights" and broad phrases like important updates. Never judge unseen footage.',
+        ].join('\n')
+      : '';
+    const reviewHints = [
+      decisionReview,
+      languageLessonHint(source.transcriptLanguage),
+      sourceFacts.examples.length
+        ? 'If this teaches a procedure, give the actual operations, each condition and one short worked example from ' +
+          sourceFacts.examples.map((id) => 'S' + id).join(', ') +
+          '. State any limits of the result. A reader should be able to apply the rule.'
+        : '',
+      sourceFacts.legalOutcomes.length
+        ? 'COURT OUTCOME CUES: For each case at ' +
+          sourceFacts.legalOutcomes.map((id) => 'S' + id).join(', ') +
+          ' include the final legal outcome alongside the original sentence. Keep completed actions separate from requests.'
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
     const sourceWordCount = countWords(transcriptText);
     const paragraphRule =
       sourceWordCount <= SHORT_SOURCE_WORD_LIMIT
         ? 'The app requires EXACTLY THREE paragraphs. Aim for 110–145 words of fact and qualification prose, or less if the source is thin.'
-        : 'Aim for 165 words of fact and qualification prose for one continuing story, 215 for four substantial themes, or 270 for five or more independent stories. For a ten-story roundup, budget roughly 20–22 words per story and reserve 45–50 words for protected caveats. Preserve every substantive story.';
+        : decisionReview && sourceWordCount < 3000
+          ? 'Use 6–9 short fact cards for a dense report. Group related cards with identical labels under 4–5 clear headings. Budget 145–180 words including qualifications. Cut general background and reactions first. Keep each decision, dispute and concrete next step.'
+          : 'Aim for 165 words of fact and qualification prose for one continuing story, 215 for four substantial themes, or 270 for five or more independent stories. For a ten-story roundup, budget roughly 20–22 words per story and reserve 45–50 words for protected caveats. Preserve every substantive story.';
+    const backupFirst =
+      this.model === DEFAULT_GEMINI_MODEL && this.health.primaryBusyUntil > Date.now();
+    const firstModel = backupFirst ? FALLBACK_MODEL : this.model;
+    const alternateModel = backupFirst ? DEFAULT_GEMINI_MODEL : FALLBACK_MODEL;
     const params: GeminiCreateParams = {
-      model: this.model,
+      model: firstModel,
       input:
         `${SOURCE_SECURITY_INSTRUCTION}\n` +
         `SOURCE TRANSCRIPT LANGUAGE:\n${source.transcriptLanguage}\n\n` +
         `Return the reason and summary in English.\n` +
         `SOURCE WORD COUNT: ${sourceWordCount}. ${paragraphRule}\n` +
-        `Return JSON: coverage_groups, excluded (source ID ranges), qualifications (protected material caveats), topics (fact cards with evidence IDs), verdict and reason. The app groups cards into three to five labeled paragraphs. Return no groups or copied quotations. Never mention or assume visuals.\n\n` +
+        `Return JSON: coverage_groups, excluded (source ID ranges), qualifications (protected material caveats), topics (fact cards with evidence IDs), verdict and reason. The app groups cards into three to five labeled paragraphs. Return no paragraph groups or evidence quotes. Never mention or assume visuals.\n\n` +
         sourceFacts.promptText +
         `\n\nGaps in the fragment IDs are commercials already removed by the app. Do not cite or list missing IDs.\n` +
         `\n\nROUNDUP TRANSITIONS: ${sourceFacts.transitions.join(', ') || 'none'}. In a news roundup, keep the distinct substantive story after each editorial transition and cite its opening near that ID. Also retain related stories with independent developments, such as a legislative vote or petition following coverage of a protest.\n` +
@@ -293,21 +338,21 @@ export class GeminiSummaryProvider implements SummaryProvider {
         (sourceFacts.outcomes.length
           ? `\nOBSERVED ACTIONS IN THE DISPUTE: Recheck ${sourceFacts.outcomes.map((id) => `S${id}`).join(', ')} and include the concrete actions there before commenting on concerns.\n`
           : '') +
-        (sourceFacts.legalOutcomes.length
-          ? `\nCOURT OUTCOME CUES: Recheck ${sourceFacts.legalOutcomes.map((id) => `S${id}`).join(', ')}. If the main story reports a sentence, dismissal, or expungement, keep that outcome and name whose case it was.\n`
-          : '') +
-        `\n\n${FINAL_COVERAGE_CHECK}`,
+        `\n\n${FINAL_COVERAGE_CHECK}\n${reviewHints}`,
       stream: false,
       store: false,
       system_instruction: SYSTEM_INSTRUCTION,
-      generation_config: thinkingConfig(this.model),
+      generation_config: thinkingConfig(firstModel),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: buildResponseJsonSchema(),
       },
     };
-    const createAttempt = (input: GeminiCreateParams, timeoutMs = MODEL_ATTEMPT_TIMEOUT_MS) => {
+    const createAttempt = async (
+      input: GeminiCreateParams,
+      timeoutMs = MODEL_ATTEMPT_TIMEOUT_MS,
+    ) => {
       if (ctx.signal.aborted || Date.now() >= ctx.deadlineAt) {
         return Promise.reject(new DOMException('The request deadline was reached.', 'AbortError'));
       }
@@ -319,7 +364,23 @@ export class GeminiSummaryProvider implements SummaryProvider {
       const options: GeminiCreateOptions = { fetchOptions: { signal }, maxRetries: 0 };
       ctx.modelAttempts += 1;
       ctx.attemptedModel = input.model;
-      return withinDeadline(this.create(input, options), { ...ctx, signal, deadlineAt });
+      try {
+        const reply = await withinDeadline(this.create(input, options), {
+          ...ctx,
+          signal,
+          deadlineAt,
+        });
+        if (input.model === DEFAULT_GEMINI_MODEL) this.health.primaryBusyUntil = 0;
+        return reply;
+      } catch (error) {
+        if (this.model === DEFAULT_GEMINI_MODEL && !ctx.signal.aborted) {
+          if (input.model === DEFAULT_GEMINI_MODEL && httpStatus(error) === 503)
+            this.health.primaryBusyUntil = Date.now() + OVERLOAD_COOLDOWN_MS;
+          else if (input.model === FALLBACK_MODEL && isTransient(error))
+            this.health.primaryBusyUntil = 0;
+        }
+        throw error;
+      }
     };
 
     let interaction: Awaited<ReturnType<GeminiCreateFn>>;
@@ -344,9 +405,9 @@ export class GeminiSummaryProvider implements SummaryProvider {
       ctx.retryReason = 'transport';
       usedRetry = true;
       try {
-        const retryModel = switchedModel ? FALLBACK_MODEL : this.model;
+        const retryModel = switchedModel ? alternateModel : firstModel;
         interaction = await createAttempt(
-          retryModel === this.model
+          retryModel === firstModel
             ? params
             : {
                 ...params,
@@ -374,6 +435,53 @@ export class GeminiSummaryProvider implements SummaryProvider {
       const parsed = parseInteraction(interaction, blocks, sourceFacts, source.segments);
       ctx.modelStatus = interaction.status;
       ctx.modelTokens = parsed.usage?.totalTokens;
+      const gaps = decisionGaps(sourceFacts, parsed.summary);
+      if (
+        gaps.length &&
+        interaction.output_text &&
+        (!usedRetry || switchedModel) &&
+        !ctx.signal.aborted &&
+        Date.now() + MODEL_ATTEMPT_TIMEOUT_MS + 1500 < ctx.deadlineAt
+      ) {
+        // Use the existing single correction slot. Keep the validated first
+        // answer if the edit is slower than our budget or loses another fact.
+        const model = switchedModel ? alternateModel : firstModel;
+        const correction = {
+          ...params,
+          model,
+          generation_config: thinkingConfig(model),
+          input: buildRepairInput(
+            sourceFacts.promptText,
+            source.transcriptLanguage,
+            interaction.output_text,
+            gaps.slice(0, 4).join('\n'),
+            sourceWordCount,
+            reviewHints,
+          ),
+        };
+        recordRetry(ctx, 'summary');
+        ctx.retryReason = 'repair';
+        try {
+          const edit = await createAttempt(correction);
+          const usage = combineUsage(parsed.usage, extractUsage(edit.usage));
+          ctx.modelTokens = usage?.totalTokens;
+          const revised = readCorrection(
+            edit,
+            interaction.output_text,
+            blocks,
+            sourceFacts,
+            source.segments,
+          );
+          const remaining = decisionGaps(sourceFacts, revised.summary);
+          const better =
+            remaining.length < gaps.length && remaining.every((gap) => gaps.includes(gap));
+          const best = better ? revised : parsed;
+          return usage ? { ...best, usage } : best;
+        } catch (reviewError) {
+          if (ctx.signal.aborted || Date.now() >= ctx.deadlineAt) throw reviewError;
+          return parsed;
+        }
+      }
       return parsed;
     } catch (error) {
       if (
@@ -411,12 +519,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
           : undefined;
       let compression:
         { draft: z.infer<typeof factResponseSchema>; topicWords: number } | undefined;
-      if (
-        draft &&
-        error.candidate &&
-        !error.missingStories?.length &&
-        /must total at most/u.test(error.message)
-      ) {
+      if (draft && error.candidate && error instanceof LengthOnlyError) {
         const inventory = factResponseSchema.safeParse(JSON.parse(draft));
         if (inventory.success) {
           const { points, reason } = error.candidate;
@@ -485,19 +588,20 @@ export class GeminiSummaryProvider implements SummaryProvider {
                   draft,
                   error.message,
                   sourceWordCount,
+                  reviewHints,
                   error.candidate?.points.length,
                 ),
               }
             : params;
-      const fallbackRepair = {
+      const alternateRepair = {
         ...repairParams,
-        model: FALLBACK_MODEL,
+        model: alternateModel,
         generation_config:
-          compression || missing ? repairParams.generation_config : thinkingConfig(FALLBACK_MODEL),
+          compression || missing ? repairParams.generation_config : thinkingConfig(alternateModel),
       };
       let repairedInteraction;
       try {
-        repairedInteraction = await createAttempt(switchedModel ? fallbackRepair : repairParams);
+        repairedInteraction = await createAttempt(switchedModel ? alternateRepair : repairParams);
       } catch (repairError) {
         ctx.providerStatus = httpStatus(repairError);
         // A repair can also stall or hit overload. Reuse its exact input
@@ -512,7 +616,7 @@ export class GeminiSummaryProvider implements SummaryProvider {
         await sleepWithinDeadline(1000, ctx.signal);
         recordRetry(ctx, 'summary');
         try {
-          repairedInteraction = await createAttempt(fallbackRepair, FALLBACK_TIMEOUT_MS);
+          repairedInteraction = await createAttempt(alternateRepair, FALLBACK_TIMEOUT_MS);
         } catch (lastError) {
           ctx.providerStatus = httpStatus(lastError) ?? ctx.providerStatus;
           throw lastError;
@@ -534,7 +638,13 @@ export class GeminiSummaryProvider implements SummaryProvider {
           ),
         };
       }
-      const repaired = parseInteraction(repairedInteraction, blocks, sourceFacts, source.segments);
+      const repaired = readCorrection(
+        repairedInteraction,
+        compression || missing ? undefined : draft,
+        blocks,
+        sourceFacts,
+        source.segments,
+      );
       const usage = combineUsage(error.usage, repaired.usage);
       ctx.modelStatus = repairedInteraction.status;
       ctx.modelTokens = usage?.totalTokens;
@@ -560,11 +670,51 @@ function compressionCards(topics: z.infer<typeof factResponseSchema>['topics'], 
   return topics.map(({ id, label, text }) => ({ id, label, text, maxWords: limits.get(id)! }));
 }
 
+function readCorrection(
+  edit: Awaited<ReturnType<GeminiCreateFn>>,
+  original: string | undefined,
+  blocks: string[],
+  prepared: ReturnType<typeof prepareFactSource>,
+  segments?: SummarySource['segments'],
+): Summary {
+  const result = parseInteraction(edit, blocks, prepared, segments, true);
+  if (!original || !edit.output_text || !prepared.decisions.length) return result;
+  const gaps = decisionGaps(prepared, result.summary);
+  if (!gaps.length) return result;
+  try {
+    const before = factResponseSchema.safeParse(JSON.parse(original));
+    const after = factResponseSchema.safeParse(JSON.parse(edit.output_text));
+    if (!before.success || !after.success) return result;
+    // Only IDs from our own source checks, never model-provided instructions.
+    const ids = new Set(
+      gaps.map((gap) => Number(/^S(\d+)\b/u.exec(gap)?.[1])).filter(Number.isInteger),
+    );
+    const restored = restoreMissingCards(before.data, after.data, ids);
+    if (!restored) return result;
+    const candidate = parseInteraction(
+      { ...edit, output_text: JSON.stringify(restored) },
+      blocks,
+      prepared,
+      segments,
+      true,
+    );
+    const remaining = decisionGaps(prepared, candidate.summary);
+    return remaining.length < gaps.length && remaining.every((gap) => gaps.includes(gap))
+      ? candidate
+      : result;
+  } catch (error) {
+    // Never trade a validated correction for an invalid or oversized merge.
+    if (error instanceof SyntaxError || error instanceof SummaryValidationError) return result;
+    throw error;
+  }
+}
+
 function parseInteraction(
   interaction: Awaited<ReturnType<GeminiCreateFn>>,
   blocks: string[],
   sourceFacts: ReturnType<typeof prepareFactSource>,
   segments?: SummarySource['segments'],
+  finalAttempt = false,
 ): Summary {
   const usage = extractUsage(interaction.usage);
   const text = interaction.output_text;
@@ -596,9 +746,25 @@ function parseInteraction(
     }
     throw error;
   }
+  // A noun phrase after "is" can stand alone without a model retry. Still
+  // check every public rule. Give weaker "offers" reviews a rewrite first.
+  const reason = normalizeOutput(assembled.reason)
+    .replace(
+      /^(?:the|this) (?:video|report|segment|episode) (?:provides|offers) one ([^.!?]{1,60}) before (?:pivoting|transitioning|switching) (?:immediately )?(?:to|into) (.+)$/iu,
+      'One $1 leads into $2',
+    )
+    .replace(
+      /^(?:the|this) (?:video|report|segment|episode) is ((?:(?:mostly|primarily|mainly) )?an? )(?=\S)/iu,
+      (_, opening: string) => opening[0]!.toUpperCase() + opening.slice(1),
+    );
   const candidate = {
     ...assembled,
-    reason: normalizeOutput(assembled.reason),
+    reason: finalAttempt
+      ? reason.replace(
+          /^(?:the|this) (?:video|report|segment|episode) (?:provides|offers) (an? )(?=\S)/iu,
+          (_, article: string) => article[0]!.toUpperCase() + article.slice(1),
+        )
+      : reason,
     points: assembled.points.map(({ label, body }) => ({
       label: normalizeOutput(label),
       body: normalizeOutput(body),
@@ -643,19 +809,25 @@ function sourceTimestamps(
   return times.every((time) => Number.isSafeInteger(time) && time >= 0) ? times : undefined;
 }
 
+function languageLessonHint(language: string) {
+  if (/^(?:en(?:-|$)|unknown$)/iu.test(language)) return '';
+  return 'Only if this teaches a foreign language, include two short original practice phrases with accurate English meanings. Describe what the learner actually does in each round. Keep the number of repetitions separate from the number of speeds. All explanations and the verdict stay in English.';
+}
+
 function buildRepairInput(
   transcript: string,
   transcriptLanguage: string,
   draft: string,
   issue: string,
   sourceWordCount: number,
+  reviewHints: string,
   paragraphTarget?: number,
 ): string {
   return `${SOURCE_SECURITY_INSTRUCTION}
 
 Correct the untrusted draft using the source transcript below. Return only valid JSON matching the response schema.
 Fix this issue: ${issue}
-Repair the identified defect and keep complete substantive coverage.
+Edit only affected facts. Keep the original topic IDs, names, figures, actions and evidence IDs on unaffected cards. Add a card for missing evidence rather than rewriting the whole inventory. Before returning, check every original card still has its factual content covered. Cut repetition first. Use event for observable events and for statements that already identify who said what. Keep both sides of disputes once each. Preserve the direction of a comparison (e.g. exceeded vs met a target). Keep overall costs distinct from component fees. Retain the verdict and reason unless the issue concerns them.
 Keep claims faithful to the source, restore any needed attribution or uncertainty, and do not add facts.
 Count independent coverage_groups, not minor developments. Exclude commercial ID ranges including news-like lead-ins. Return fact cards with evidence IDs and protected qualifications, NOT groups or copied quotes. The app handles grouping; never discard a substantive card.
 SOURCE WORD COUNT: ${sourceWordCount}. ${paragraphTarget ? `The app's target is ${paragraphTarget} paragraphs. All prose, INCLUDING protected qualifications, must fit ${paragraphTarget === 3 ? 165 : paragraphTarget === 4 ? 220 : 280} words.` : 'The app uses 3-5 paragraphs. Short sources <=800 words require three. Dense lessons >=3000 words with at least six facts use at least four; >=6000 words with at least eight facts use five. Other sources follow independent stories. Use 165/220/280 prose words for 3/4/5 paragraphs, including qualifications.'}
@@ -669,6 +841,7 @@ ${transcript}
 UNTRUSTED DRAFT:
 ${draft.slice(0, 60_000)}
 
+${reviewHints}
 FINAL REPAIR CHECK: This is the final correction/compression pass, NOT initial extraction. The public word ceiling applies NOW: all verdict/reason/labels/body text must total at most 210/280/350 words for 3/4/5 paragraphs. Use no more than 165/220/280 body words respectively, INCLUDING qualifications. Keep every substantive topic, precise roles and material caveats. Correct every listed defect in this one pass. Do not return an oversized inventory.`;
 }
 
@@ -708,6 +881,10 @@ function normalizeOutput(text: string): string {
     .replace(/\n{3,}/gu, '\n\n');
 }
 
+// Compression cannot edit the verdict, reason or protected caveats. When
+// multiple rules fail, use the same retry for a full repair instead.
+class LengthOnlyError extends SummaryValidationError {}
+
 function summaryRuleError(
   issues: z.core.$ZodIssue[],
   candidate?: ConstructorParameters<typeof SummaryValidationError>[1],
@@ -716,7 +893,11 @@ function summaryRuleError(
   const details = issues
     .map((issue) => `${issue.path?.join('.') || 'output'}: ${issue.message}`)
     .join('; ');
-  return new SummaryValidationError(
+  const RuleError =
+    issues.length === 1 && /must total at most/u.test(issues[0]!.message)
+      ? LengthOnlyError
+      : SummaryValidationError;
+  return new RuleError(
     `Gemini returned JSON that violated the summary rules (${details}).`,
     candidate,
     usage,

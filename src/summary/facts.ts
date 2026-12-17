@@ -1,3 +1,4 @@
+import { prepareDecisions, checkDecisions, decisionGaps } from './decisions.js';
 import { z } from 'zod';
 import {
   countGeneratedWords,
@@ -35,7 +36,9 @@ export const factResponseSchema = z.object({
           .trim()
           .min(1)
           .max(80)
-          .describe('Short content label, normally 2-4 words; no colon or Markdown.'),
+          .describe(
+            'A short heading naming the issue in 2–4 words. Reuse it for related cards. No field names, event tags, colons or Markdown.',
+          ),
         kind: z.enum(['event', 'attributed']),
         text: z
           .string()
@@ -63,7 +66,9 @@ export const factResponseSchema = z.object({
       'Protected material denials, uncertainty and cautions. Select original fragment IDs, never reconstruct source quotes. Appended unchanged to the relevant fact card. Do not duplicate in the card.',
     ),
   verdict: coverageResponseSchema.shape.verdict,
-  reason: coverageResponseSchema.shape.reason,
+  reason: coverageResponseSchema.shape.reason.describe(
+    'One direct English sentence of 10–20 words. WATCH names a specific payoff that needs the buildup. SKIM names the useful part and what to skip. SKIP names a concrete waste of time. No generic praise or plot recap.',
+  ),
 });
 
 export const factCompressionSchema = z.object({
@@ -85,6 +90,49 @@ export const missingStorySchema = z.object({
 });
 
 type FactDraft = z.infer<typeof factResponseSchema>;
+
+/** A correction can fix one factual error and quietly drop an unrelated
+ * development. Only propose restoring whole cards for an identified gap
+ * whose evidence vanished. The caller must validate the entire result. */
+export function restoreMissingCards(
+  original: FactDraft,
+  revised: FactDraft,
+  missingFragments: ReadonlySet<number>,
+) {
+  const anchors = new Set(revised.topics.flatMap((t) => t.evidence));
+  const unavailable = (id: number) =>
+    anchors.has(id) || inRanges(id, revised.excluded) || inRanges(id, original.excluded);
+  const additions = original.topics.filter(
+    (t) =>
+      t.evidence.some((id) => missingFragments.has(id)) &&
+      !t.evidence.some(unavailable) &&
+      !revised.topics.some((other) => other.text === t.text),
+  );
+  if (!additions.length) return undefined;
+  const topics = [...revised.topics];
+  const qualifications = [...revised.qualifications];
+  let nextId = Math.max(...topics.map((topic) => topic.id));
+  for (const card of additions) {
+    // A changed group number is unsafe unless only one storyline remains.
+    const group = original.coverage_groups.find((g) => g.id === card.coverage_group_id);
+    const destination =
+      revised.coverage_groups.length === 1 && original.coverage_groups.length === 1
+        ? revised.coverage_groups[0]
+        : revised.coverage_groups.find((g) => g.subject === group?.subject);
+    if (!destination) continue;
+    const id = ++nextId;
+    const start = Math.min(...card.evidence);
+    const index = topics.findIndex((t) => Math.min(...t.evidence) > start);
+    topics.splice(index < 0 ? topics.length : index, 0, {
+      ...card,
+      id,
+      coverage_group_id: destination.id,
+    });
+    for (const caveat of original.qualifications.filter((q) => q.topic_id === card.id))
+      qualifications.push({ ...caveat, topic_id: id });
+  }
+  return topics.length > revised.topics.length ? { ...revised, topics, qualifications } : undefined;
+}
 
 export function fillMissingStories(original: FactDraft, reply: unknown, starts: number[]) {
   const parsed = missingStorySchema.safeParse(reply);
@@ -225,11 +273,34 @@ function inRanges(id: number, ranges: FragmentRange[]): boolean {
   return ranges.some(({ start, end }) => id >= start && id <= end);
 }
 
+function subjectWords(text: string) {
+  return new Set(
+    (text.toLowerCase().match(/\p{L}{5,}/gu) ?? [])
+      .map((word) => word.replace(/s$/u, ''))
+      .filter(
+        (word) =>
+          !/^(?:about|after|their|there|these|those|think|would|which|might|could|under|other|around|because|before|believe|claim|claimed|following|people|report|reported|should|something|statement|according|through|without|another|however|saying|called)$/u.test(
+            word,
+          ),
+      ),
+  );
+}
+
 export function prepareFactSource(blocks: string[]) {
   const fragments = sourceFragments(blocks);
   const ads = recruitmentAds(fragments);
   const included = fragments.filter(({ id }) => !inRanges(id, ads));
   const source = included.map((fragment) => fragment.text).join(' ');
+  // Point back to worked steps so the reader can apply the rule.
+  const examples = included
+    .filter(
+      ({ text }) =>
+        /\b(?:multiply|divide|subtract|add)\b[^.!?]{0,40}\b(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b/iu.test(
+          text,
+        ) && /\b(?:if|then|rule|odd|even|example|equals?|times|divided)\b/iu.test(text),
+    )
+    .slice(0, 3)
+    .map(({ id }) => id);
   const onlineDispute =
     /\b(?:allegations?|accusations?|defamation|grooming|cheating)\b/iu.test(source) &&
     /\b(?:stream(?:er|ing|s)?|instagram|youtube|tiktok|podcast|social media)\b/iu.test(source);
@@ -239,10 +310,12 @@ export function prepareFactSource(blocks: string[]) {
   return {
     fragments,
     ads,
+    examples,
     promptText: included.map(({ id, text }) => `[S${id}] ${text}`).join('\n'),
     transitions: transitionIds(fragments).filter((id) => !inRanges(id, ads)),
     required: qualificationIds(included, true),
     hints: qualificationIds(included, false),
+    ...prepareDecisions(included, source),
     onlineDispute,
     outcomes,
     legalOutcomes: included
@@ -362,6 +435,20 @@ function keepReportedInvestment(text: string, evidence: string): string {
 }
 
 function keepSourcedNames(text: string, evidence: string, source: string): string {
+  // Roundups can put a job title from another clip on a correctly named
+  // speaker. Keep the name alone when its cited introduction lacks that
+  // affiliation and the full source never pairs the title with the name.
+  text = text.replace(
+    /^((?:Former|Current) [A-Z]{2,10} (?:cast member|host|reporter|analyst|employee|executive)) (\p{Lu}[\p{L}'’-]+ \p{Lu}[\p{L}'’-]+)\b/u,
+    (full, role: string, name: string) => {
+      const local = evidence.toLowerCase();
+      return local.includes(name.toLowerCase()) &&
+        !local.includes(role.toLowerCase()) &&
+        !source.includes(full.toLowerCase())
+        ? name
+        : full;
+    },
+  );
   // Only shorten an unsupported expansion when the evidence actually uses the
   // surname on its own as a person. Keep sourced given names, titles and names
   // with uncertain matches for the normal evidence checks.
@@ -397,7 +484,27 @@ export function assembleFactCards(
       `Fact cards are invalid: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`,
     );
   const value = parsed.data;
-  const sourceWordCount = countWords(blocks.join(' '));
+  const sourceText = blocks.join(' ');
+  const sourceWordCount = countWords(sourceText);
+  // Keep the lesson itself ahead of channel housekeeping. Drop a resource
+  // plug only if the same theme still has content and no caveat is attached.
+  if (value.content_type === 'lesson' && value.topics.length > 3) {
+    const keep = value.topics.filter(
+      (topic) =>
+        !/\b(?:downloadable (?:pdf|worksheet)|(?:download|get) (?:a |the )?(?:free )?(?:pdf|worksheet))\b/iu.test(
+          topic.text,
+        ) ||
+        !/\b(?:in (?:the )?description|link|video series|subscribe|channel|sign up)\b/iu.test(
+          topic.text,
+        ) ||
+        value.qualifications.some((q) => q.topic_id === topic.id),
+    );
+    if (
+      keep.length >= 3 &&
+      value.coverage_groups.every((group) => keep.some((t) => t.coverage_group_id === group.id))
+    )
+      value.topics = keep;
+  }
   // Unlabelled clips in personal online disputes cannot establish who made a
   // speculative clinical assessment. Retain the independent reported action.
   const personalDispute =
@@ -480,8 +587,44 @@ export function assembleFactCards(
       throw new SummaryValidationError(`Reference S${id} must be an original source fragment.`);
     return { passage: fragment.passage, quote: fragment.text, statement_id: id };
   };
+  // A range in the introduction can be loose. Prefer the actual number
+  // of classes when the lesson explicitly assigns one output to each digit.
+  const tenDigits =
+    value.content_type === 'lesson' &&
+    /\b(?:ten|10) (?:output )?neurons,? each representing one of the digits\b/iu.test(sourceText);
+  // Repeating a dialogue three times does not imply three distinct speeds.
+  const rolePlay =
+    value.content_type === 'lesson' &&
+    /(?:Dialog|Gespräch)[^.!?]{0,80}\bdreimal\b/iu.test(sourceText) &&
+    /\bdrittes Mal\b[^.!?]{0,100}\bRolle\b/iu.test(sourceText) &&
+    !/drei (?:verschiedenen? )?Geschwindigkeiten/iu.test(sourceText);
+  if (rolePlay) value.reason = value.reason.replace(/\bthree-speed\b/giu, 'three-round');
+  // Captions alone can't establish which shots were repeated.
+  if (value.verdict === 'SKIM')
+    value.reason = value.reason.replace(
+      /^(Skim [^.!?]{16,}?)(?:, but skip| while skipping) [^.!?]*\b(?:footage|reaction shots|camera angles)\b[^.!?]*[.!]?$/iu,
+      '$1.',
+    );
   for (const topic of value.topics) {
     const evidence = textFromFragments(topic.evidence);
+    if (tenDigits)
+      topic.text = topic.text.replace(
+        /\b(?:a )?(?:single )?digit (?:(?:output|classification) )?(?:(?:ranging )?from (?:0|zero) to|between (?:0|zero) and) (?:10|ten)\b/giu,
+        'one of ten digits',
+      );
+    if (rolePlay && /\b(?:dialogue|conversation|shadowing)\b/iu.test(topic.text))
+      topic.text = topic.text
+        .replace(/\bat three (?:different )?speeds\b/giu, 'in three rounds')
+        .replace(/\bthree-speed\b/giu, 'three-round');
+    if (
+      value.content_type === 'lesson' &&
+      topic.kind === 'event' &&
+      /\b(?:pixel|vector|matrix|weighted sum|integer|algorithm|variable)s?\b/iu.test(topic.text)
+    )
+      topic.text = topic.text.replace(
+        /^The (?:host|speaker|instructor) (?:explains|shows) that (the |a |an )/iu,
+        (_, article: string) => article[0]!.toUpperCase() + article.slice(1),
+      );
     topic.text = keepSeparateUnfollows(cleanUnsupportedDate(topic.text, evidence), evidence);
     if (personalDispute) {
       const nearby = textFromFragments(topic.evidence.flatMap((id) => [id - 1, id, id + 1]));
@@ -515,9 +658,32 @@ export function assembleFactCards(
     }
   }
   value.qualifications.forEach((q) => reference(q.evidence));
-  const issues: string[] = [];
+  const issues = checkDecisions(prepared, value, textFromFragments);
   const missingStories: number[] = [];
   for (const qualification of value.qualifications) {
+    // The model sometimes adds its own skeptical commentary to dialogue.
+    // Never ask it to invent proof or verification criteria for a story.
+    if (
+      value.content_type === 'simple_story' &&
+      /\b(?:no objective proof|making (?:it|this) unverifiable|cannot be independently verified)\b/iu.test(
+        qualification.text,
+      )
+    ) {
+      const evidence = textFromFragments([
+        qualification.evidence - 1,
+        qualification.evidence,
+        qualification.evidence + 1,
+      ]);
+      if (
+        /\b(?:the|their|your|you|they|that)\b/iu.test(evidence) &&
+        !/\b(?:proof|prove|evidence|verif\w*|unverifiable|confirm\w*|doubt\w*)\b/iu.test(evidence)
+      )
+        issues.push(
+          'Qualification for topic ' +
+            qualification.topic_id +
+            ' adds an unsupported judgment about proof. Keep only doubts stated by a source. Do not fact-check fictional premises.',
+        );
+    }
     if (
       /^technically speculation[,.;]\s+but I (?:feel|think|believe)\b/iu.test(qualification.text) &&
       /\btechnically speculation\b/iu.test(fragments.get(qualification.evidence)!.text)
@@ -541,14 +707,54 @@ export function assembleFactCards(
     // A long tutorial can explain a tool and revisit its setup troubleshooting
     // a few minutes later. Material denials still use the local source boundary.
     const end = Math.max(...groupEvidence);
+    const localContext = [
+      qualification.evidence - 1,
+      qualification.evidence,
+      qualification.evidence + 1,
+    ]
+      .map((i) => fragments.get(i)?.text ?? '')
+      .join(' ');
+    // A rebuttal can follow a short aside. Require both the claim's subject
+    // in the surrounding captions and wording from the rebuttal itself.
+    const gap = qualification.evidence - end;
+    const lessonHypothesis =
+      value.content_type === 'lesson' &&
+      gap >= 3 &&
+      gap <= 6 &&
+      /\b(?:hypothesi[sz]es|theori[sz]es|hypothesis|might)\b/iu.test(topic.text) &&
+      /\b(?:uncertain|whether|another question|unclear)\b/iu.test(qualification.text);
+    let sameSubject = false;
+    if ((value.content_type === 'news_roundup' && gap === 3) || lessonHypothesis) {
+      const nearby = subjectWords(
+        lessonHypothesis
+          ? [qualification.evidence - 2, qualification.evidence - 1, qualification.evidence]
+              .map((i) => fragments.get(i)?.text ?? '')
+              .join(' ')
+          : localContext,
+      );
+      const cited = subjectWords(fragments.get(qualification.evidence)!.text);
+      sameSubject =
+        [...subjectWords(topic.text)].filter((word) => nearby.has(word)).length >= 2 &&
+        [...subjectWords(qualification.text)].some((word) => cited.has(word));
+    }
+    const contextEnd =
+      sameSubject && !lessonHypothesis ? qualification.evidence + 1 : qualification.evidence;
     const closingCaveat =
-      qualification.evidence === end + 2 &&
-      !prepared.required.some((id) => Math.abs(id - qualification.evidence) <= 1) &&
-      !prepared.transitions.some((id) => id > end && id <= qualification.evidence) &&
+      (gap === 2 || sameSubject) &&
+      !prepared.required.some((id) => id > end && id <= qualification.evidence + 1) &&
+      !prepared.transitions.some((id) => id > end && id <= contextEnd) &&
+      ![...prepared.ads, ...value.excluded].some(
+        (range) => range.end > end && range.start <= contextEnd,
+      ) &&
       !value.topics.some(
         (other) =>
           other.coverage_group_id !== topic.coverage_group_id &&
-          other.evidence.some((id) => Math.abs(id - qualification.evidence) < 2),
+          other.evidence.some((id) => id > end && id <= qualification.evidence + 1),
+      );
+    if (lessonHypothesis && closingCaveat)
+      qualification.text = qualification.text.replace(
+        /\bour (final |trained )?network\b/iu,
+        'the $1network',
       );
     const scopePadding =
       value.content_type === 'lesson' &&
@@ -569,13 +775,6 @@ export function assembleFactCards(
     // Captions may misspell names, so only check two-word names already used in
     // another story, and consider nearby context as well as this story's citations.
     const otherTopics = value.topics.filter((t) => t.coverage_group_id !== topic.coverage_group_id);
-    const localContext = [
-      qualification.evidence - 1,
-      qualification.evidence,
-      qualification.evidence + 1,
-    ]
-      .map((i) => fragments.get(i)?.text ?? '')
-      .join(' ');
     if (
       personalDispute &&
       /^the burden of proof\b/iu.test(qualification.text) &&
@@ -657,6 +856,36 @@ export function assembleFactCards(
   }
   if (value.content_type === 'news_roundup') {
     const cited = new Set(value.topics.flatMap((topic) => topic.evidence));
+    // A conviction followed by a granted expungement is one development.
+    // A repair that can only add missing headlines cannot fix the earlier card.
+    for (const id of prepared.legalOutcomes) {
+      const passage = fragments.get(id)!.text;
+      if (
+        !/\b(?:granted [^.!?]{0,70}conviction expunged|conviction (?:was|has been) expunged)\b/iu.test(
+          passage,
+        ) ||
+        /\b(?:never|not|if|unless|no judge|would|could)\b[^.!?]{0,70}\b(?:granted|expunged)\b/iu.test(
+          passage,
+        )
+      )
+        continue;
+      const nearby = value.topics.filter((t) => t.evidence.some((ref) => Math.abs(ref - id) <= 4));
+      const account = [
+        ...nearby.map((t) => t.text),
+        ...value.qualifications
+          .filter((q) => nearby.some((t) => t.id === q.topic_id))
+          .map((q) => q.text),
+      ].join(' ');
+      if (
+        /\b(?:convict(?:ed|ion)|probation|sentenced)\b/iu.test(account) &&
+        !/\b(?:expung\w*|eras\w*|cleared|removed|wiped|sealed)\b/iu.test(account)
+      )
+        issues.push(
+          'S' +
+            id +
+            ' reports that the conviction was later expunged. Keep that outcome with the original sentence and correct person.',
+        );
+    }
     for (const start of prepared.transitions) {
       if (value.excluded.some((span) => start >= span.start && start <= span.end)) continue;
       if (![start, start + 1, start + 2, start + 3].some((fragment) => cited.has(fragment)))
@@ -680,6 +909,11 @@ export function assembleFactCards(
       `Preserve the sourced action in the discussion at S${prepared.outcomes[0]}. Report what happened without inferring mental health or motive.`,
     );
   }
+  // Model inventories sometimes append an early worked example at the end.
+  // Place it next to the explanation before balancing paragraphs. Sorting
+  // whole paragraphs afterwards cannot recover the skipped jump target.
+  if (value.content_type === 'lesson' && value.coverage_groups.length === 1)
+    value.topics.sort((a, b) => Math.min(...a.evidence) - Math.min(...b.evidence));
   const data = {
     content_type: value.content_type,
     coverage_groups: value.coverage_groups,
@@ -740,6 +974,10 @@ export function assembleFactCards(
       `The roundup starts another story around S${start}, but no emitted story cites its opening. Add the distinct news and its outcome using evidence there.`,
     );
   if (issues.length) {
+    if (!onlyMissingStories && prepared.decisions.length) {
+      const prose = weighted.topics.map((topic) => topic.text).join(' ');
+      issues.push(...decisionGaps(prepared, prose).slice(0, 4));
+    }
     // When provenance and length both need repair, report both in the one
     // available retry without locking the fields that need factual corrections.
     if (result) {
