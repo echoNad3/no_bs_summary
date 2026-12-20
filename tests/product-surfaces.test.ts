@@ -58,8 +58,8 @@ describe('local MVP manifests', () => {
     expect(sharedCss).toContain('border-radius: var(--radius-card)');
     expect(sharedCss).toContain('env(safe-area-inset-top, 0px)');
     expect(sharedCss).toContain('420px');
-    expect(sharedCss).toContain('.section-copy');
-    expect(sharedCss).toContain('.connection-section');
+    expect(sharedCss).toContain('#usage-meter');
+    expect(sharedCss).toContain('.access-status');
     expect(sharedCss).toContain('.resource-actions .resource-link + .resource-link');
     expect(pwaCss).toContain("@import '../../shared/theme.css'");
     expect(pwaCss).toContain('width: min(100%, 736px)');
@@ -80,7 +80,7 @@ describe('local MVP manifests', () => {
     expect(manifest).toMatchObject({
       manifest_version: 3,
       name: 'No BS Summary',
-      version: '0.9.7',
+      version: '0.9.8',
       minimum_chrome_version: '114',
       permissions: ['sidePanel', 'storage'],
       background: { service_worker: 'background.js', type: 'module' },
@@ -200,7 +200,7 @@ describe('local MVP manifests', () => {
 
   it('precaches the built JS and CSS needed for a first offline launch', async () => {
     const worker = await fs.readFile('apps/pwa/public/sw.js', 'utf8');
-    expect(worker).toContain("const CACHE = 'nbs-shell-v27'");
+    expect(worker).toContain("const CACHE = 'nbs-shell-v28'");
     expect(worker).toContain("event.data?.type === 'SKIP_WAITING'");
     expect(worker).toContain('/\\.(?:css|js)$/u');
     expect(worker).toContain("'/icons/icon-192.svg'");
@@ -218,10 +218,10 @@ describe('local MVP manifests', () => {
       expect(html).toContain('id="retry-request"');
       expect(html).toContain('id="copy-diagnostics"');
       expect(html).toContain('id="test-connection"');
-      expect(html).toContain('id="free-user-usage"');
-      expect(html).toContain('id="free-shared-usage"');
-      expect(html).toContain('Passwordless access this month');
-      expect(html).toContain('Your network');
+      expect(html).toContain('id="monthly-usage"');
+      expect(html).toContain('id="usage-meter"');
+      expect(html).not.toContain('Passwordless access this month');
+      expect(html).not.toContain('Shared pool');
       expect(html).toContain('id="save-settings"');
       expect(html).toContain('id="text-size"');
       expect(html).toContain('id="video-thumbnail"');

@@ -1,5 +1,3 @@
-import type { BackendStatus } from './api-client.js';
-
 export function hideCaptionRetry(code: string): boolean {
   return [
     'CAPTION_SERVICE_CREDITS_EXHAUSTED',
@@ -9,25 +7,34 @@ export function hideCaptionRetry(code: string): boolean {
   ].includes(code);
 }
 
-export function showBalances(status?: BackendStatus) {
-  const panel = document.getElementById('caption-balances')!;
-  panel.hidden = status?.access !== 'owner';
-  if (panel.hidden) return;
-  for (const name of ['fetchtranscript', 'supadata'] as const) {
-    const value = status?.captionCredits?.[name];
-    const checked = status?.captionCheckedAt?.[name];
-    const row = document.getElementById(name + '-left')!;
-    row.textContent =
-      value === undefined
-        ? 'Unknown'
-        : value === 0
-          ? 'Empty'
-          : (value < 10 ? 'Low · ' : '') + value + ' left';
-    row.classList.toggle('low', value !== undefined && value < 10);
-    document.getElementById(name + '-checked')!.textContent = checked
-      ? 'Last checked ' + new Date(checked).toLocaleString()
-      : name === 'fetchtranscript'
-        ? 'Updated after an owner lookup.'
-        : 'Check again later.';
+/** Move a single live region with the action that started the job. */
+export function bindFeedback(input: HTMLInputElement) {
+  const status = document.getElementById('status')!;
+  const errors = document.getElementById('error-actions')!;
+  const cancel = document.getElementById('cancel-request')!;
+  const top = status.parentElement!,
+    original = cancel.parentElement!;
+  const bottom = document.querySelector<HTMLElement>('.regenerate-actions')!;
+  const result = bottom.parentElement!;
+  input.addEventListener('input', () => input.removeAttribute('aria-invalid'));
+  function place(regenerating = false) {
+    const below = regenerating && !result.hidden;
+    status.textContent = '';
+    errors.hidden = true;
+    errors.querySelector('details')!.open = false;
+    (below ? bottom : original).append(cancel);
+    (below ? result : top).append(status, errors);
   }
+  function reveal() {
+    if (status.parentElement === result && bottom.getBoundingClientRect().top < innerHeight)
+      (errors.hidden ? status : errors).scrollIntoView({ block: 'nearest' });
+  }
+  function invalid() {
+    place();
+    input.setAttribute('aria-invalid', 'true');
+    status.dataset.state = 'error';
+    status.textContent = 'Paste a valid YouTube video link.';
+    input.focus();
+  }
+  return { place, reveal, invalid };
 }

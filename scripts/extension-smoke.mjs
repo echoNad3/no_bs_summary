@@ -164,11 +164,11 @@ try {
       contentType: 'application/json',
       body: JSON.stringify({
         status: 'ok',
-        access: route.request().headers()['x-app-password'] === 'wrong' ? 'free' : 'owner',
-        captionCredits: { fetchtranscript: 7, supadata: 0 },
+        access: route.request().headers()['x-app-password'] !== 'test-password' ? 'free' : 'owner',
+        monthlyCredits: { used: 23, limit: 200 },
         captionCheckedAt: { fetchtranscript: Date.now(), supadata: Date.now() },
         dailyGeneration:
-          route.request().headers()['x-app-password'] === 'wrong'
+          route.request().headers()['x-app-password'] !== 'test-password'
             ? null
             : {
                 used: 0,
@@ -218,32 +218,44 @@ try {
   assert.equal(await pwaSettings.isVisible(), false);
   await pwaPage.locator('#settings-button').click();
   assert.equal(await pwaSettings.isVisible(), true);
+  await waitForText(pwaPage.locator('#connection-status'), 'Guest access');
+  await waitForText(pwaPage.locator('#usage-value'), '0 of 5 used');
   await pwaPage.locator('#password').fill('wrong');
+  assert.equal(await pwaPage.locator('#monthly-usage').isHidden(), true);
   await pwaPage.locator('#test-connection').click();
   await waitForText(
     pwaPage.locator('#connection-status'),
-    'Incorrect owner password. Clear it for guest access.',
+    'Incorrect password. Clear it for guest access.',
   );
-  assert.equal(await pwaPage.locator('#caption-balances').isHidden(), true);
+  assert.equal(await pwaPage.locator('#monthly-usage').isHidden(), true);
   await pwaPage.locator('#password').fill('test-password');
   await pwaPage.locator('#text-size').selectOption('large');
   assert.equal(await pwaPage.locator('html').getAttribute('data-text-size'), 'large');
   await pwaPage.locator('#test-connection').click();
-  await waitForText(pwaPage.locator('#connection-status'), 'Connected · 100/100 daily remaining');
+  await waitForText(pwaPage.locator('#connection-status'), 'Owner access');
   assert.equal(await pwaPage.locator('#connection-status').getAttribute('data-state'), 'success');
-  await waitForText(pwaPage.locator('#fetchtranscript-left'), 'Low · 7 left');
-  await waitForText(pwaPage.locator('#supadata-left'), 'Empty');
-  assert.match(await pwaPage.locator('#fetchtranscript-checked').innerText(), /Last checked/);
-  report.checks.ownerBalanceWarning = true;
-  await waitForText(pwaPage.locator('#free-user-usage'), '5/5 left');
-  await waitForText(pwaPage.locator('#free-shared-usage'), '50/50 left');
+  await waitForText(pwaPage.locator('#usage-value'), '23 of 200 used');
+  assert.equal(await pwaPage.locator('#usage-meter').getAttribute('value'), '23');
+  assert.doesNotMatch(
+    await pwaSettings.innerText(),
+    /guest|passwordless|network|daily|FetchTranscript|Supadata/i,
+  );
+  report.checks.ownerMonthlyUsage = true;
+  assert.equal(await pwaPage.locator('#app-update-action').isVisible(), false);
+  await pwaPage.locator('#settings-more summary').click();
   assert.equal(
     await pwaPage.locator('#settings-dialog a[href*="github.com/echoNad3"]').isVisible(),
     true,
   );
-  await waitForText(pwaPage.locator('#android-update-status'), 'APK available.');
+  await waitForText(pwaPage.locator('#app-update-action'), 'Download Android app');
   await assertSettingsPolish(pwaPage, true);
-  await pwaPage.locator('#close-settings').click();
+  if (screenshotDir) {
+    await fs.mkdir(screenshotDir, { recursive: true });
+    await pwaPage.screenshot({ path: path.join(screenshotDir, 'pwa-owner.png') });
+  }
+  await pwaPage.locator('#save-settings').click();
+  await verifyPasswordEdit(pwaPage);
+  await verifyInvalidLink(pwaPage);
   await assertHeaderControlsAligned(pwaPage);
   await assertBrandArtworkCentered(pwaPage);
   await assertNoHorizontalOverflow(pwaPage);
@@ -260,6 +272,7 @@ try {
   const pwaOutput = await readRenderedOutput(pwaPage);
   assertSummaryOutput(pwaOutput);
   await assertPlainSummary(pwaPage);
+  assert.equal(await pwaPage.locator('#summary a').count(), 0);
   await assertResultPolish(pwaPage);
   assert.equal(await pwaPage.locator('#reading-stats').count(), 0);
   assert.equal(await pwaPage.locator('#meta').count(), 0);
@@ -365,11 +378,11 @@ try {
       headers: { 'access-control-allow-origin': '*' },
       body: JSON.stringify({
         status: 'ok',
-        access: route.request().headers()['x-app-password'] === 'wrong' ? 'free' : 'owner',
-        captionCredits: { fetchtranscript: 7, supadata: 0 },
+        access: route.request().headers()['x-app-password'] !== 'test-password' ? 'free' : 'owner',
+        monthlyCredits: { used: 23, limit: 200 },
         captionCheckedAt: { fetchtranscript: Date.now(), supadata: Date.now() },
         dailyGeneration:
-          route.request().headers()['x-app-password'] === 'wrong'
+          route.request().headers()['x-app-password'] !== 'test-password'
             ? null
             : {
                 used: 4,
@@ -427,26 +440,34 @@ try {
   assert.equal(await urlInput.isHidden(), true);
   await sidePanelPage.locator('#settings-button').click();
   assert.equal(await settingsDialog.isVisible(), true);
+  await waitForText(sidePanelPage.locator('#usage-value'), '1 of 5 used');
   await sidePanelPage.locator('#password').fill('test-password');
   await sidePanelPage.locator('#video-thumbnail').waitFor({ state: 'visible' });
   await sidePanelPage.locator('#text-size').selectOption('extra-large');
   assert.equal(await sidePanelPage.locator('html').getAttribute('data-text-size'), 'extra-large');
   await sidePanelPage.locator('#test-connection').click();
-  await waitForText(
-    sidePanelPage.locator('#connection-status'),
-    'Connected · 96/100 daily remaining',
-  );
+  await waitForText(sidePanelPage.locator('#connection-status'), 'Owner access');
   assert.equal(
     await sidePanelPage.locator('#connection-status').getAttribute('data-state'),
     'success',
   );
-  await waitForText(sidePanelPage.locator('#free-user-usage'), '4/5 left');
-  await waitForText(sidePanelPage.locator('#free-shared-usage'), '42/50 left');
+  await waitForText(sidePanelPage.locator('#usage-value'), '23 of 200 used');
+  assert.doesNotMatch(
+    await settingsDialog.innerText(),
+    /guest|passwordless|network|daily|FetchTranscript|Supadata/i,
+  );
+  await sidePanelPage.locator('#password').fill('');
+  await waitForText(sidePanelPage.locator('#usage-value'), '1 of 5 used');
+  await sidePanelPage.locator('#password').fill('test-password');
+  await sidePanelPage.locator('#test-connection').click();
+  await waitForText(sidePanelPage.locator('#connection-status'), 'Owner access');
+  await sidePanelPage.locator('#settings-more summary').click();
   assert.equal(
     await sidePanelPage.locator('#settings-dialog a[href*="github.com/echoNad3"]').isVisible(),
     true,
   );
-  await sidePanelPage.locator('#close-settings').click();
+  await sidePanelPage.locator('#save-settings').click();
+  await verifyPasswordEdit(sidePanelPage);
   await assertHeaderControlsAligned(sidePanelPage);
   await assertBrandArtworkCentered(sidePanelPage);
   report.checks.currentYouTubeUrlDetected = true;
@@ -470,10 +491,8 @@ try {
   const extensionOutput = await readRenderedOutput(sidePanelPage);
   assertSummaryOutput(extensionOutput);
   await assertPlainSummary(sidePanelPage);
-  assert.equal(
-    await sidePanelPage.locator('#summary .summary-timestamp').nth(1).getAttribute('href'),
-    'https://www.youtube.com/watch?v=EwMSGdE2bOQ&t=75s',
-  );
+  assert.equal(await sidePanelPage.locator('#summary a').count(), 0);
+  assert.ok((await sidePanelPage.locator('#summary li strong').count()) >= 3);
   await assertResultPolish(sidePanelPage);
   assert.equal(await submit.isEnabled(), true);
   assert.equal(await status.innerText(), 'Summary ready.');
@@ -495,9 +514,37 @@ try {
   );
   await sidePanelPage.locator('#regenerate').click();
   await failedRegeneration;
-  await waitForText(status, 'Could not create a fresh summary. Try again.');
+  await waitForText(status, 'Couldn’t regenerate. Kept your previous summary.');
+  assert.equal(
+    await status.evaluate(
+      (el) =>
+        el.closest('#result') !== null && el.getBoundingClientRect().bottom <= innerHeight + 1,
+    ),
+    true,
+  );
+  assert.equal(await sidePanelPage.locator('#result #retry-request').isVisible(), true);
   assert.equal((await readRenderedOutput(sidePanelPage)).summary, freshExtensionOutput.summary);
   assert.equal(await result.isVisible(), true);
+  await sidePanelPage.evaluate(() => {
+    globalThis.__nbsCopiedDiagnostics = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          globalThis.__nbsCopiedDiagnostics = text;
+        },
+      },
+    });
+  });
+  await sidePanelPage.locator('#error-actions summary').click();
+  await sidePanelPage.locator('#copy-diagnostics').click();
+  assert.equal(await sidePanelPage.locator('#copy-diagnostics').innerText(), 'Copied diagnostics');
+  const copiedDiagnostics = await sidePanelPage.evaluate(
+    () => globalThis.__nbsCopiedDiagnostics ?? '',
+  );
+  assert.match(copiedDiagnostics, /Code: SUMMARY_FAILED/u);
+  assert.doesNotMatch(copiedDiagnostics, /example\.com/u);
+
   const retriedRegeneration = waitForSummaryResponse(sidePanelPage, productionApiUrl);
   await sidePanelPage.locator('#retry-request').click();
   const retriedRegenerationResponse = await retriedRegeneration;
@@ -527,7 +574,10 @@ try {
     });
   }
   await sidePanelPage.locator('#settings-button').click();
+  await waitForText(sidePanelPage.locator('#usage-value'), '23 of 200 used');
   await assertSettingsPolish(sidePanelPage, true);
+  if (screenshotDir)
+    await sidePanelPage.screenshot({ path: path.join(screenshotDir, 'extension-owner.png') });
   await sidePanelPage.locator('#close-settings').click();
   assert.deepEqual(extensionPayload, pwaPayload);
   assert.deepEqual(extensionOutput, pwaOutput);
@@ -596,26 +646,8 @@ try {
   await urlInput.fill('https://example.com');
   await submit.click();
   await waitForText(status, 'Paste a valid YouTube video link.');
-  assert.equal(await sidePanelPage.locator('#error-actions').isVisible(), true);
-  await sidePanelPage.evaluate(() => {
-    globalThis.__nbsCopiedDiagnostics = '';
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        writeText: async (text) => {
-          globalThis.__nbsCopiedDiagnostics = text;
-        },
-      },
-    });
-  });
-  await sidePanelPage.locator('#copy-diagnostics').click();
-  assert.equal(await sidePanelPage.locator('#copy-diagnostics').innerText(), 'Copied diagnostics');
-  const copiedDiagnostics = await sidePanelPage.evaluate(
-    () => globalThis.__nbsCopiedDiagnostics ?? '',
-  );
-  assert.match(copiedDiagnostics, /Code: INVALID_VIDEO_URL/u);
-  assert.doesNotMatch(copiedDiagnostics, /example\.com/u);
-  await sidePanelPage.locator('#retry-request').click();
+  assert.equal(await sidePanelPage.locator('#error-actions').isVisible(), false);
+  await verifyInvalidLink(sidePanelPage);
   assert.equal(await result.isHidden(), true);
   assert.equal(await submit.isEnabled(), true);
   assert.equal(await submit.innerText(), 'Cut the BS');
@@ -923,6 +955,41 @@ async function assertNoHorizontalOverflow(page) {
   );
 }
 
+async function verifyInvalidLink(page) {
+  const requests = [];
+  const watch = (req) => {
+    if (req.url().includes('/api/')) requests.push(req.url());
+  };
+  page.on('request', watch);
+  await page.locator('#url').fill('https://example.com/not-a-video');
+  for (const action of ['#submit', '#copy-transcript']) {
+    await page.locator(action).click();
+    await waitForText(page.locator('#status'), 'Paste a valid YouTube video link.');
+    assert.equal(await page.locator('#error-actions').isVisible(), false);
+    assert.equal(await page.locator('#url').evaluate((el) => document.activeElement === el), true);
+  }
+  page.off('request', watch);
+  assert.deepEqual(requests, []);
+}
+async function verifyPasswordEdit(page) {
+  const open = page.locator('#settings-button');
+  const field = page.locator('#password');
+  await open.click();
+  await waitForText(page.locator('#connection-status'), 'Owner access');
+  await field.fill('rejected-typo');
+  await page.locator('#save-settings').click();
+  await waitForText(
+    page.locator('#connection-status'),
+    'Incorrect password. Clear it for guest access.',
+  );
+  assert.equal(await page.locator('#settings-dialog').isVisible(), true);
+  await page.keyboard.press('Escape');
+  await open.click();
+  await waitForText(page.locator('#connection-status'), 'Owner access');
+  assert.equal(await field.inputValue(), 'test-password');
+  await page.locator('#close-settings').click();
+}
+
 async function assertSettingsPolish(page, expectPhoneWidth = false) {
   const geometry = await page.locator('#settings-dialog').evaluate((dialog) => {
     const box = dialog.getBoundingClientRect();
@@ -930,17 +997,14 @@ async function assertSettingsPolish(page, expectPhoneWidth = false) {
     const resources = dialog.querySelector('.resource-actions');
     const secondLink = dialog.querySelector('.resource-actions .resource-link:nth-child(2)');
     const resourceLinks = [...dialog.querySelectorAll('.resource-actions .resource-link')];
-    const connection = dialog.querySelector('.connection-section');
-    const connectionTitle = connection?.querySelector('h3');
+    const connection = dialog.querySelector('.access-status');
+    const connectionTitle = dialog.querySelector('#usage-label');
     const connectionStatus = connection?.querySelector('.settings-status');
     const fieldLabel = dialog.querySelector('label[for="password"]');
-    const quotaRow = dialog.querySelector('.quota-row');
-    const buildLabel = dialog.querySelector('.build-label');
+    const quotaRow = dialog.querySelector('#usage-note');
     const resourceStyle = resources ? getComputedStyle(resources) : undefined;
     const secondStyle = secondLink ? getComputedStyle(secondLink) : undefined;
     const connectionBox = connection?.getBoundingClientRect();
-    const connectionTitleBox = connectionTitle?.getBoundingClientRect();
-    const connectionStatusBox = connectionStatus?.getBoundingClientRect();
     return {
       viewportWidth: document.documentElement.clientWidth,
       viewportHeight: document.documentElement.clientHeight,
@@ -955,14 +1019,9 @@ async function assertSettingsPolish(page, expectPhoneWidth = false) {
       resourceBorder: resourceStyle?.borderTopWidth,
       divider: secondStyle?.borderTopWidth,
       connectionHeight: connectionBox?.height,
-      connectionCopyGap:
-        connectionTitleBox && connectionStatusBox
-          ? connectionStatusBox.top - connectionTitleBox.bottom
-          : undefined,
       fieldLabelSize: fieldLabel ? getComputedStyle(fieldLabel).fontSize : undefined,
       statusSize: connectionStatus ? getComputedStyle(connectionStatus).fontSize : undefined,
       quotaSize: quotaRow ? getComputedStyle(quotaRow).fontSize : undefined,
-      buildSize: buildLabel ? getComputedStyle(buildLabel).fontSize : undefined,
       headingSize: connectionTitle ? getComputedStyle(connectionTitle).fontSize : undefined,
       resourceSize: secondLink ? getComputedStyle(secondLink).fontSize : undefined,
       resourceOrder: resourceLinks.map((link) => link.textContent.trim()),
@@ -989,10 +1048,8 @@ async function assertSettingsPolish(page, expectPhoneWidth = false) {
   assert.equal(geometry.resourceBorder, '1px');
   assert.equal(geometry.divider, '1px');
   assert.ok(geometry.connectionHeight <= 112, JSON.stringify(geometry));
-  assert.ok(geometry.connectionCopyGap <= 9, JSON.stringify(geometry));
   assert.equal(geometry.fieldLabelSize, geometry.statusSize);
   assert.equal(geometry.statusSize, geometry.quotaSize);
-  if (geometry.buildSize !== undefined) assert.equal(geometry.statusSize, geometry.buildSize);
   assert.equal(geometry.headingSize, geometry.resourceSize);
   assert.deepEqual(geometry.resourceOrder, ['Chrome extension', 'GitHub repo']);
 }

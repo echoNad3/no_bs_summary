@@ -1,7 +1,42 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { handleRequest, SlidingWindowRateLimiter, SummaryJob } from '../src/worker.js';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it('bounds concurrent waits, rechecks storage on timeout and releases slots on abort', async () => {
+  vi.useFakeTimers();
+  const running = {
+    status: 'running',
+    stage: 'writing',
+    expiresAt: Date.now() + 60_000,
+    requestId: crypto.randomUUID(),
+  };
+  const storage = { get: vi.fn().mockResolvedValue(running) };
+  const job = new SummaryJob({ storage } as unknown as DurableObjectState, {} as WorkerBindings);
+  const controller = new AbortController();
+  const read = (signal?: AbortSignal) =>
+    job.fetch(
+      new Request('https://summary-job.internal', {
+        headers: { 'x-after-stage': 'writing' },
+        signal,
+      }),
+    );
+  const first = read(controller.signal);
+  const rest = Array.from({ length: 7 }, () => read());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await (await read()).json()).toMatchObject({ waitForChange: false });
+  controller.abort();
+  expect(await (await first).json()).toMatchObject({ waitForChange: true });
+  await vi.advanceTimersByTimeAsync(2999);
+  expect(storage.get).toHaveBeenCalledTimes(10);
+  storage.get.mockResolvedValue({ ...running, status: 'done', result: { summary: 'ready' } });
+  await vi.advanceTimersByTimeAsync(1);
+  for (const response of await Promise.all(rest)) expect(response.status).toBe(200);
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it.each(['owner', 'guest', 'legacy'])(
   'recovers a %s job after duplicate submissions and a network change',
@@ -12,6 +47,7 @@ it.each(['owner', 'guest', 'legacy'])(
       put: async (key: string, value: unknown) => {
         stored.set(key, value);
       },
+      delete: async (key: string) => stored.delete(key),
       setAlarm: vi.fn().mockResolvedValue(undefined),
     };
     const storage = {
@@ -144,7 +180,7 @@ it.each(['owner', 'guest', 'legacy'])(
       status: 'done',
       result: { videoId: 'Gb9H4eozG7M' },
     });
-    expect(quota).toHaveBeenCalledTimes(1);
+    expect(quota).toHaveBeenCalledTimes(mode === 'owner' ? 1 : 2);
     expect(fetcher).toHaveBeenCalledTimes(2);
   },
 );

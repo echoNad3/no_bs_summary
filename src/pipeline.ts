@@ -96,7 +96,7 @@ async function fetchAndSummarize(
   let transcript: TranscriptResult;
   try {
     markStage(context, 'transcript-fetch');
-    const stage = stageContext(context, 15_000);
+    const stage = stageContext(context, 18_000);
     try {
       transcript = await withinDeadline(
         options.transcriptProvider.fetchTranscript(input.videoId, stage.context, input.language),
@@ -152,6 +152,7 @@ async function fetchAndSummarize(
       verdict: summary.verdict,
       reason: summary.reason,
       summary: summary.summary,
+      ...(summary.readingText ? { readingText: summary.readingText } : {}),
       ...(summary.startSeconds ? { startSeconds: summary.startSeconds } : {}),
       videoId: input.videoId,
       language: transcript.language,

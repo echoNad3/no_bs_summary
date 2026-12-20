@@ -218,10 +218,52 @@ describe('raw transcript route', () => {
     expect(await (await get(path, true)).json()).toMatchObject({ text: 'Owner captions' });
     expect(await (await get(path)).json()).toMatchObject({ text: 'Guest captions' });
     await get(path);
-    expect(await (await get('status')).json()).not.toHaveProperty('captionCredits');
+    const guest = await (await get('status')).json();
+    expect(guest).not.toHaveProperty('captionCredits');
+    expect(guest).not.toHaveProperty('monthlyCredits');
     expect(upstream).toHaveBeenCalledTimes(2);
     expect(await (await get('status', true)).json()).toMatchObject({
       captionCredits: { fetchtranscript: 91, supadata: 93 },
+      monthlyCredits: { used: 16, limit: 200 },
+    });
+  });
+
+  it('only totals complete monthly balances and uses the actual shared plan size', async () => {
+    const env = makeEnv({ FETCHTRANSCRIPT_API_KEY: 'owner', SUPADATA_API_KEY: 'guest' });
+    const deps = { generationQuota: new FakeGenerationQuota(), now: () => Date.UTC(2026, 1, 1) };
+    const check = async () =>
+      (
+        await handleRequest(
+          new Request('https://app.example.workers.dev/api/status', {
+            headers: { 'x-app-password': 'correct horse' },
+          }),
+          env,
+          deps,
+        )
+      ).json();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ maxCredits: 80, usedCredits: 6 })),
+    );
+    expect(await check()).not.toHaveProperty('monthlyCredits');
+    const balance = (remaining: number, checkedAt: number) =>
+      env.SUMMARIES.put(
+        'caption-balance:v2:fetchtranscript',
+        JSON.stringify({ remaining, checkedAt }),
+      );
+    await balance(0, deps.now() - 1);
+    expect(await check()).not.toHaveProperty('monthlyCredits');
+    await balance(110, deps.now());
+    expect(await check()).not.toHaveProperty('monthlyCredits');
+    await balance(0, deps.now());
+    expect(await check()).toMatchObject({ monthlyCredits: { used: 106, limit: 180 } });
+    deps.now = () => Date.UTC(2026, 1, 1, 1);
+    await env.SUMMARIES.put('caption-unconfirmed', String(deps.now() - 2));
+    expect(await check()).toMatchObject({ monthlyCredits: { estimated: true, used: 106 } });
+    await balance(82, deps.now());
+    expect(((await check()) as { monthlyCredits: unknown }).monthlyCredits).toEqual({
+      used: 24,
+      limit: 180,
     });
   });
 

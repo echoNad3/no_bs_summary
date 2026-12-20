@@ -48,6 +48,7 @@
             <input
               id="url"
               name="url"
+              aria-describedby="status"
               type="url"
               inputmode="url"
               autocomplete="url"
@@ -64,7 +65,7 @@
           <div class="submit-actions">
             <button id="submit" class="primary-button" type="submit">Cut the BS</button>
             <button id="cancel-request" class="secondary-button" type="button" hidden>
-              Cancel
+              Stop waiting
             </button>
           </div>
           <button id="copy-transcript" class="secondary-button" type="button">
@@ -82,10 +83,13 @@
 
         <p id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
         <div id="error-actions" class="error-actions" hidden>
-          <button id="retry-request" class="secondary-button" type="button">Retry</button>
-          <button id="copy-diagnostics" class="secondary-button" type="button">
-            Copy diagnostics
-          </button>
+          <button id="retry-request" class="secondary-button" type="button">Try again</button>
+          <details class="more">
+            <summary>More</summary>
+            <button id="copy-diagnostics" class="secondary-button" type="button">
+              Copy diagnostics
+            </button>
+          </details>
         </div>
       </section>
 
@@ -122,7 +126,7 @@
 
         <div class="settings-fields">
           <div class="field-group">
-            <label for="password">Password (optional)</label>
+            <label for="password">Owner password (optional)</label>
             <div class="password-control">
               <input
                 id="password"
@@ -130,7 +134,7 @@
                 type="password"
                 autocomplete="current-password"
                 maxlength="200"
-                placeholder="Free access without a password"
+                placeholder="Leave blank for guest access"
               />
               <button
                 id="toggle-password"
@@ -147,6 +151,16 @@
             </div>
           </div>
 
+          <div class="access-status">
+            <p id="connection-status" class="settings-status" role="status"></p>
+            <button id="test-connection" class="small-button" type="button">Check</button>
+          </div>
+          <section id="monthly-usage" class="settings-section" aria-labelledby="usage-label" hidden>
+            <h3 id="usage-label"></h3>
+            <strong id="usage-value"></strong>
+            <progress id="usage-meter" aria-labelledby="usage-label" hidden></progress>
+            <p id="usage-note" class="settings-status"></p>
+          </section>
           <div class="field-group compact-field">
             <label for="text-size">Text size</label>
             <select id="text-size" name="text-size">
@@ -156,81 +170,31 @@
             </select>
           </div>
 
-          <div class="settings-section">
-            <div class="section-heading">
-              <h3>Passwordless access this month</h3>
+          <details class="more" id="settings-more">
+            <summary>More</summary>
+            <div class="resource-actions">
+              <a
+                class="resource-link"
+                href="https://chromewebstore.google.com/detail/no-bs-summary/fnphiadakmbpimdclfohfpbbliejhnmc"
+                target="_blank"
+                rel="noreferrer"
+                >Chrome extension
+                <svg class="resource-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M14 5h5v5M19 5l-8 8" />
+                  <path d="M18 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg
+              ></a>
+              <a
+                class="resource-link"
+                href="https://github.com/echoNad3/no_bs_summary"
+                target="_blank"
+                rel="noreferrer"
+                >GitHub repo
+                <svg class="resource-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M14 5h5v5M19 5l-8 8" />
+                  <path d="M18 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg
+              ></a>
             </div>
-            <div class="quota-list">
-              <p class="quota-row">
-                <span>Your network</span>
-                <strong id="free-user-usage">—/5 left</strong>
-              </p>
-              <p class="quota-row">
-                <span>Shared pool</span>
-                <strong id="free-shared-usage">—/50 left</strong>
-              </p>
-            </div>
-            <p class="settings-status">
-              Cached results don’t count. The owner password bypasses both limits.
-            </p>
-          </div>
-
-          <section class="settings-section" id="caption-balances" hidden>
-            <h3>Caption credits</h3>
-            <div class="quota-list">
-              <div>
-                <p class="quota-row">
-                  <span>FetchTranscript</span><strong id="fetchtranscript-left"></strong>
-                </p>
-                <p id="fetchtranscript-checked" class="settings-status"></p>
-              </div>
-              <div>
-                <p class="quota-row"><span>Supadata</span><strong id="supadata-left"></strong></p>
-                <p id="supadata-checked" class="settings-status"></p>
-              </div>
-            </div>
-            <p class="settings-status">
-              Owner lookups use FetchTranscript first. Supadata covers guests and backup requests.
-            </p>
-          </section>
-          <div class="settings-section connection-section">
-            <div class="section-heading">
-              <div class="section-copy">
-                <h3>Connection</h3>
-                <p
-                  id="connection-status"
-                  class="settings-status"
-                  role="status"
-                  aria-live="polite"
-                ></p>
-              </div>
-              <button id="test-connection" class="small-button" type="button">Test</button>
-            </div>
-          </div>
-
-          <div class="resource-actions">
-            <a
-              class="resource-link"
-              href="https://chromewebstore.google.com/detail/no-bs-summary/fnphiadakmbpimdclfohfpbbliejhnmc"
-              target="_blank"
-              rel="noreferrer"
-              >Chrome extension
-              <svg class="resource-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M14 5h5v5M19 5l-8 8" />
-                <path d="M18 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg
-            ></a>
-            <a
-              class="resource-link"
-              href="https://github.com/echoNad3/no_bs_summary"
-              target="_blank"
-              rel="noreferrer"
-              >GitHub repo
-              <svg class="resource-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M14 5h5v5M19 5l-8 8" />
-                <path d="M18 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg
-            ></a>
-          </div>
-
+          </details>
           <button id="save-settings" class="primary-button full-width" type="button">Done</button>
         </div>
       </dialog>

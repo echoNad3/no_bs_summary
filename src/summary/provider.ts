@@ -54,6 +54,8 @@ export const summaryResponseSchema = z.object({
 });
 
 const publicSummaryShape = z.object({
+  // The canonical summary remains readable by installed clients.
+  readingText: z.string().min(1).max(SUMMARY_CHARACTER_LIMIT).optional(),
   verdict: z.enum(['WATCH', 'SKIM', 'SKIP']),
   reason: z.string().trim().min(1).max(REASON_CHARACTER_LIMIT),
   summary: z.string().trim().min(1).max(SUMMARY_CHARACTER_LIMIT),
@@ -259,6 +261,13 @@ function hasRepeatedWord(text: string): boolean {
     // A name can end in a spelled-out number right before a duration:
     // “Thing Two two months ago”. This is a name followed by a time phrase.
     const before = text.slice(0, match.index);
+    if (
+      /\b(?:\d+(?:[.,]\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\s+$/iu.test(
+        before,
+      ) &&
+      /^(?:billion|million|trillion)$/iu.test(match[1]!)
+    )
+      return false;
     const after = text.slice(match.index + match[0].length);
     return !(
       /\b\p{Lu}[\p{L}'’-]*\s+$/u.test(before) &&
@@ -364,6 +373,11 @@ export class SummaryValidationError extends Error {
     readonly candidate?: SummaryCandidate,
     readonly usage?: SummaryUsage,
     readonly missingStories?: number[],
+    readonly field?:
+      | 'length'
+      | 'reason'
+      | { attribution: number[] }
+      | { qualification: { topic_id: number; evidence: number } },
   ) {
     super(message);
     this.name = 'SummaryValidationError';

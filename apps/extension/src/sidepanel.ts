@@ -1,10 +1,6 @@
-import { showBalances, hideCaptionRetry } from '../../shared/captions.js';
-import {
-  ApiClientError,
-  CURRENT_SUMMARY_OUTPUT_VERSION,
-  checkBackend,
-  connectionLabel,
-} from '../../shared/api-client.js';
+import { bindSettingsUsage } from '../../shared/settings-usage.js';
+import { bindFeedback, hideCaptionRetry } from '../../shared/captions.js';
+import { ApiClientError, CURRENT_SUMMARY_OUTPUT_VERSION } from '../../shared/api-client.js';
 import type { StoredSummaryResult, SummarizeInput } from '../../shared/api-client.js';
 import {
   isLegacySavedSummary,
@@ -54,7 +50,7 @@ function onCopying(active: boolean) {
 }
 const submitButton = requiredElement<HTMLButtonElement>('submit');
 const regenerateButton = requiredElement<HTMLButtonElement>('regenerate');
-const regenerateLabel = requiredElement<HTMLSpanElement>('regenerate-label');
+
 const summaryVersionNote = requiredElement<HTMLParagraphElement>('summary-version-note');
 const status = requiredElement<HTMLParagraphElement>('status');
 const result = requiredElement<HTMLElement>('result');
@@ -69,10 +65,8 @@ const cancelButton = requiredElement<HTMLButtonElement>('cancel-request');
 const retryButton = requiredElement<HTMLButtonElement>('retry-request');
 const diagnosticsButton = requiredElement<HTMLButtonElement>('copy-diagnostics');
 const errorActions = requiredElement<HTMLElement>('error-actions');
-const testConnectionButton = requiredElement<HTMLButtonElement>('test-connection');
-const connectionStatus = requiredElement<HTMLParagraphElement>('connection-status');
-const freeUserUsage = requiredElement<HTMLElement>('free-user-usage');
-const freeSharedUsage = requiredElement<HTMLElement>('free-shared-usage');
+const feedback = bindFeedback(urlInput);
+const access = bindSettingsUsage(DEFAULT_BACKEND_URL, passwordInput, settingsDialog);
 const textSizeInput = requiredElement<HTMLSelectElement>('text-size');
 const videoThumbnail = requiredElement<HTMLImageElement>('video-thumbnail');
 
@@ -115,8 +109,6 @@ urlInput.addEventListener('paste', (event) => {
 });
 
 passwordInput.addEventListener('input', () => {
-  showBalances();
-  connectionStatus.textContent = '';
   if (
     lastFailure instanceof ApiClientError &&
     ['INVALID_PASSWORD', 'OWNER_REQUIRED'].includes(lastFailure.code)
@@ -136,25 +128,29 @@ const resetTranscriptCopy = bindCopyTranscript(
   passwordInput,
   onCopying,
   openSettings,
+  access.current,
+  feedback.invalid,
 );
 retryButton.addEventListener('click', () => void submitSummary(lastAttemptWasRegeneration));
 diagnosticsButton.addEventListener('click', () => void copyDiagnostics());
-testConnectionButton.addEventListener('click', () => void testConnection());
 
 textSizeInput.addEventListener('change', () => {
   const textSize = parseTextSize(textSizeInput.value);
   applyTextSize(textSize);
-  void saveSettings({ password: passwordInput.value.trim(), textSize });
+  void saveSettings({ password: access.current(), textSize });
 });
 
 settingsButton.addEventListener('click', () => openSettings());
 closeSettingsButton.addEventListener('click', () => settingsDialog.close());
-saveSettingsButton.addEventListener('click', () => settingsDialog.close());
+saveSettingsButton.addEventListener(
+  'click',
+  () =>
+    void access.commit(
+      (password) => void saveSettings({ password, textSize: parseTextSize(textSizeInput.value) }),
+    ),
+);
 settingsDialog.addEventListener('close', () => {
-  void saveSettings({
-    password: passwordInput.value.trim(),
-    textSize: parseTextSize(textSizeInput.value),
-  });
+  if (passwordInput.type === 'text') togglePasswordVisibility();
 });
 videoThumbnail.addEventListener('error', () => {
   videoThumbnail.hidden = true;
@@ -176,7 +172,7 @@ void initialize();
 async function initialize(): Promise<void> {
   const [settings, storedSummary] = await Promise.all([loadSettings(), loadLastSummary()]);
   savedSummary = storedSummary;
-  passwordInput.value = settings.password;
+  access.load(settings.password);
   textSizeInput.value = settings.textSize;
   applyTextSize(settings.textSize);
   await fillFromActiveTab();
@@ -225,7 +221,7 @@ async function fillFromActiveTab(): Promise<void> {
 }
 
 async function submitSummary(regenerate = false): Promise<void> {
-  if (activeRequest || copying || (!regenerate && !form.reportValidity())) return;
+  if (activeRequest || copying) return;
   const previous = regenerate ? renderedSummary : undefined;
   if (regenerate && !previous) return;
 
@@ -237,14 +233,16 @@ async function submitSummary(regenerate = false): Promise<void> {
   const expectedVideoId = videoIdFrom(input.url);
   if (!expectedVideoId) {
     lastAttemptWasRegeneration = false;
-    retryButton.hidden = false;
-    lastFailure = new ApiClientError('Paste a valid YouTube video link.', 'INVALID_VIDEO_URL');
-    setStatus(lastFailure.message, 'error');
-    errorActions.hidden = false;
+    lastFailure = undefined;
+    feedback.invalid();
     return;
   }
   const key = jobKey(expectedVideoId);
-  const job = loadSummaryJob(key) ?? startSummaryJob(input, regenerate, key);
+  const existing = loadSummaryJob(key);
+  const job =
+    existing && existing.regenerate === regenerate
+      ? existing
+      : startSummaryJob(input, regenerate, key);
   await runSummaryJob(job, expectedVideoId);
 }
 
@@ -252,7 +250,7 @@ async function runSummaryJob(job: PendingSummaryJob, expectedVideoId: string): P
   if (activeRequest || copying) return;
   const { input, regenerate } = job;
   const key = jobKey(expectedVideoId);
-  const password = passwordInput.value.trim();
+  const password = access.current();
   const controller = new AbortController();
   activeRequest = controller;
   activeRequestKind = regenerate ? 'regenerate' : 'generate';
@@ -260,10 +258,12 @@ async function runSummaryJob(job: PendingSummaryJob, expectedVideoId: string): P
   lastFailure = undefined;
   errorActions.hidden = true;
   diagnosticsButton.textContent = 'Copy diagnostics';
+  resetTranscriptCopy();
   if (!regenerate) clearResult();
+  feedback.place(regenerate);
   setBusy(true, regenerate);
   setStatus(regenerate ? 'Regenerating…' : 'Working…');
-  void saveSettings({ password, textSize: parseTextSize(textSizeInput.value) });
+  feedback.reveal();
 
   try {
     const response = await waitForSummaryJob(job, password, controller.signal, {
@@ -279,13 +279,13 @@ async function runSummaryJob(job: PendingSummaryJob, expectedVideoId: string): P
       throw new ApiClientError('The returned summary was for a different video. Try again.');
     }
     const resolvedTitle = videoIdFrom(input.url) === response.videoId ? input.title?.trim() : '';
+    feedback.place();
     renderResult(response, { ...input, title: resolvedTitle || input.title });
     if (renderedSummary) {
       savedSummary = { ...renderedSummary, savedAt: new Date().toISOString() };
       void saveLastSummary(savedSummary);
     }
     setStatus(regenerate ? 'Fresh summary ready.' : 'Summary ready.', 'success');
-    void refreshBackendStatus();
     if (settingsDialog.open) settingsDialog.close();
   } catch (error) {
     if (activeRequest !== controller) return;
@@ -295,10 +295,15 @@ async function runSummaryJob(job: PendingSummaryJob, expectedVideoId: string): P
     retryButton.hidden = hideCaptionRetry(code);
     lastFailure = error instanceof Error ? error : new Error('Unknown client error');
     setStatus(
-      error instanceof ApiClientError ? error.message : 'Something went wrong. Try again.',
+      regenerate && renderedSummary && code === 'SUMMARY_FAILED'
+        ? 'Couldn’t regenerate. Kept your previous summary.'
+        : error instanceof ApiClientError
+          ? error.message
+          : 'Something went wrong. Try again.',
       'error',
     );
     errorActions.hidden = false;
+    feedback.reveal();
     if (code.startsWith('FREE_') || code === 'INVALID_PASSWORD' || code === 'OWNER_REQUIRED') {
       openSettings();
       passwordInput.focus();
@@ -324,9 +329,7 @@ function renderResult(
   requiredElement<HTMLParagraphElement>('reason').textContent = response.reason;
   renderDetailedSummary(
     requiredElement<HTMLElement>('summary'),
-    response.summary,
-    response.videoId,
-    response.startSeconds,
+    response.readingText ?? response.summary,
   );
   const legacy = response.outputVersion !== CURRENT_SUMMARY_OUTPUT_VERSION;
   summaryVersionNote.hidden = !legacy;
@@ -346,7 +349,7 @@ function setBusy(busy: boolean, regenerating = false): void {
   submitButton.disabled = busy || copying;
   submitButton.textContent = busy && !regenerating ? 'Working…' : 'Cut the BS';
   regenerateButton.disabled = busy || copying;
-  regenerateLabel.textContent = busy && regenerating ? 'Regenerating…' : 'Regenerate';
+  regenerateButton.hidden = busy && regenerating;
   cancelButton.hidden = !busy;
   form.setAttribute('aria-busy', String(busy));
 }
@@ -398,43 +401,9 @@ function cancelFromButton(): void {
 }
 
 function clearResult(): void {
+  feedback.place();
   renderedSummary = undefined;
   result.hidden = true;
-}
-
-async function testConnection(): Promise<void> {
-  const password = passwordInput.value.trim();
-  void saveSettings({ password, textSize: parseTextSize(textSizeInput.value) });
-  await refreshBackendStatus();
-}
-
-async function refreshBackendStatus(): Promise<void> {
-  const password = passwordInput.value.trim();
-  testConnectionButton.disabled = true;
-  connectionStatus.dataset.state = '';
-  showBalances();
-  connectionStatus.textContent = 'Checking…';
-  try {
-    const backend = await checkBackend(DEFAULT_BACKEND_URL, { password, timeoutMs: 8_000 });
-    if (password !== passwordInput.value.trim()) return;
-    showBalances(backend);
-    const free = backend.freeGeneration;
-    freeUserUsage.textContent = `${free.user.remaining}/${free.user.limit} left`;
-    freeSharedUsage.textContent = `${free.shared.remaining}/${free.shared.limit} left`;
-    const wrong = password && backend.access === 'free';
-    connectionStatus.textContent = wrong
-      ? 'Incorrect owner password. Clear it for guest access.'
-      : connectionLabel(backend);
-    connectionStatus.dataset.state = wrong ? 'error' : 'success';
-  } catch (error) {
-    if (password !== passwordInput.value.trim()) return;
-    freeUserUsage.textContent = freeSharedUsage.textContent = 'Unavailable';
-    connectionStatus.textContent =
-      error instanceof ApiClientError ? error.message : 'Connection test failed.';
-    connectionStatus.dataset.state = 'error';
-  } finally {
-    testConnectionButton.disabled = false;
-  }
 }
 
 async function copyDiagnostics(): Promise<void> {
@@ -516,5 +485,5 @@ function requiredElement<T extends HTMLElement>(id: string): T {
 
 function openSettings(): void {
   if (!settingsDialog.open) settingsDialog.showModal();
-  void refreshBackendStatus();
+  void access.refresh();
 }

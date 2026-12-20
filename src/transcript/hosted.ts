@@ -34,6 +34,7 @@ export class HostedCaptions implements CaptionProvider {
     private readonly reportBalance?: (remaining: number) => void,
     private readonly backup?: CaptionProvider,
     private readonly depleted?: (ctx: RequestContext) => Promise<boolean>,
+    private readonly unconfirmed?: () => void,
   ) {}
 
   fetchTranscript(id: string, ctx: RequestContext, language?: string) {
@@ -57,9 +58,9 @@ export class HostedCaptions implements CaptionProvider {
       if (skip) throw new TranscriptError('Caption credits exhausted.', 402);
       return this.request(id, ctx, language);
     }
-    // A single primary attempt leaves time for the backup, including a stalled response body.
+    // A timeout may still spend a credit. Only switch on an explicit rejection.
     if (!skip) {
-      const timeout = Math.max(1, Math.min(8500, Math.floor((ctx.deadlineAt - Date.now()) * 0.6)));
+      const timeout = Math.max(1, Math.min(18000, ctx.deadlineAt - Date.now()));
       const controller = new AbortController();
       const cancel = () => controller.abort();
       ctx.signal.addEventListener('abort', cancel, { once: true });
@@ -67,15 +68,28 @@ export class HostedCaptions implements CaptionProvider {
       try {
         return await withinDeadline(this.request(id, primary, language), primary);
       } catch (error) {
-        if (ctx.signal.aborted || Date.now() >= ctx.deadlineAt) throw error;
+        if (!(error instanceof TranscriptError)) {
+          this.unconfirmed?.();
+          console.warn(
+            JSON.stringify({
+              event: 'caption_outcome_unknown',
+              source: this.name,
+              backupStarted: false,
+            }),
+          );
+          throw error;
+        }
+        const status = error.status ?? 0;
         if (
-          error instanceof TranscriptError &&
-          ![401, 402, 403, 408, 429].includes(error.status ?? 0) &&
-          (error.status ?? 0) < 500
+          ctx.signal.aborted ||
+          Date.now() >= ctx.deadlineAt ||
+          (![401, 402, 403, 408, 429].includes(status) && status < 500)
         )
           throw error;
-        // A successful HTTP response with the wrong video or malformed data is unsafe to reuse.
-        if (error instanceof z.ZodError || error instanceof SyntaxError) throw error;
+        console.info(
+          JSON.stringify({ event: 'caption_fallback', source: this.name, status, overlap: false }),
+        );
+        ctx.transcriptRetries++;
       } finally {
         cancel();
         ctx.signal.removeEventListener('abort', cancel);
@@ -112,6 +126,7 @@ export class HostedCaptions implements CaptionProvider {
       : (
           await fetchWithOneRetry(endpoint.href, init, ctx, {
             defaultDelayMs: 1000,
+            retryNetwork: false,
             isRetryableStatus: (s) => s === 408 || s >= 500,
           })
         ).response;
@@ -178,7 +193,7 @@ function fromFetchTranscript(body: unknown, id: string) {
   };
 }
 
-export async function supadataRemaining(key: string): Promise<number | undefined> {
+export async function supadataBalance(key: string) {
   const response = await fetch('https://api.supadata.ai/v1/me', {
     headers: { 'x-api-key': key },
     redirect: 'manual',
@@ -191,5 +206,5 @@ export async function supadataRemaining(key: string): Promise<number | undefined
       usedCredits: z.number().int().nonnegative(),
     })
     .parse(await response.json());
-  return Math.max(0, maxCredits - usedCredits);
+  return { limit: maxCredits, remaining: Math.max(0, maxCredits - usedCredits) };
 }

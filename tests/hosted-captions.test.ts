@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { HostedCaptions, supadataRemaining } from '../src/transcript/hosted.js';
+import { HostedCaptions, supadataBalance } from '../src/transcript/hosted.js';
 import { createRequestContext } from '../src/request-context.js';
 
 const id = 'GkWPIssvVis';
@@ -36,13 +36,50 @@ it('converts seconds once, preserves raw caption spacing and reports the owner b
   expect(data.segments?.at(-1)).toMatchObject({ startMs: 223400, durationMs: 2550 });
 });
 
-it.each(['network', 'timeout', 'expired key', 'known empty'])(
+it.each(['timeout', 'network', 'slow'])(
+  'never spends a second credit on an unconfirmed %s response',
+  async (kind) => {
+    vi.useFakeTimers();
+    const task = createRequestContext(20000);
+    try {
+      const upstream = vi.fn(async () => {
+        if (kind === 'network') throw new TypeError('network');
+        return new Promise<Response>((resolve) => {
+          if (kind === 'slow') setTimeout(() => resolve(Response.json(source)), 15526);
+        });
+      });
+      vi.stubGlobal('fetch', upstream);
+      const uncertain = vi.fn();
+      const provider = new HostedCaptions(
+        'fetchtranscript',
+        'test',
+        undefined,
+        new HostedCaptions('supadata', 'backup'),
+        undefined,
+        uncertain,
+      );
+      const pending = provider.fetchRawTranscript(id, task.context);
+      const check =
+        kind === 'slow'
+          ? expect(pending).resolves.toMatchObject({ provider: 'fetchtranscript' })
+          : expect(pending).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(18001);
+      await check;
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(uncertain).toHaveBeenCalledTimes(kind === 'slow' ? 0 : 1);
+    } finally {
+      task.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+it.each(['service error', 'expired key', 'known empty'])(
   'reserves time for owner fallback after %s',
   async (failure) => {
     vi.useFakeTimers();
     const upstream = vi.fn(async (url: string) => {
       if (url.includes('supadata.ai')) return Response.json(native);
-      if (failure === 'timeout') return new Promise<Response>(() => {});
+      if (failure === 'service error') return Response.json({}, { status: 503 });
       if (failure === 'expired key') return Response.json({}, { status: 401 });
       throw new TypeError('network');
     });
@@ -57,7 +94,7 @@ it.each(['network', 'timeout', 'expired key', 'known empty'])(
         async () => failure === 'known empty',
       );
       const request = primary.fetchRawTranscript(id, run.context);
-      await vi.advanceTimersByTimeAsync(8501);
+      await vi.advanceTimersByTimeAsync(1);
       expect((await request).metadata?.source).toBe('supadata');
       expect(upstream).toHaveBeenCalledTimes(failure === 'known empty' ? 1 : 2);
       expect(run.context.signal.aborted).toBe(false);
@@ -122,7 +159,7 @@ it('never forwards caption or balance credentials to a redirect target', async (
   await expect(
     new HostedCaptions('supadata', 'guest').fetchRawTranscript(id, context),
   ).rejects.toMatchObject({ status: 502 });
-  await expect(supadataRemaining('guest')).resolves.toBeUndefined();
+  await expect(supadataBalance('guest')).resolves.toBeUndefined();
   expect(upstream).toHaveBeenCalledTimes(2);
   expect(upstream).toHaveBeenCalledWith(
     expect.stringMatching(/^[^:]+:\/\/api\.supadata\.ai\//),

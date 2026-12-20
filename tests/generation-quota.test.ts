@@ -29,6 +29,7 @@ describe('generation quota', () => {
     expect(blockedReason(makeGenerationQuotaStatus(12, 5, 12, request), 'free')).toBe('user');
     expect(blockedReason(makeGenerationQuotaStatus(12, 2, 50, request), 'free')).toBe('global');
     expect(blockedReason(makeGenerationQuotaStatus(100, 2, 12, request), 'owner')).toBe('daily');
+    expect(blockedReason(makeGenerationQuotaStatus(50, 5, 50, request), 'owner')).toBeUndefined();
   });
 
   it('groups rotating IPv6 addresses by /64 but keeps IPv4 addresses distinct', () => {

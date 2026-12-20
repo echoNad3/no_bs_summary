@@ -5,8 +5,9 @@ import { videoIdFrom } from './youtube-input.js';
 const STORAGE_KEY = 'nbs-pending-summary-job';
 const MAX_RESUME_AGE_MS = 23 * 60 * 60 * 1000;
 const WAIT_LIMIT_MS = 135_000;
-const INITIAL_POLL_MS = 1_500;
-const MAX_POLL_MS = 8_000;
+const FIRST_CHECK_MS = 450;
+const ACTIVE_POLL_MS = 1_250;
+const MAX_BACKOFF_MS = 8_000;
 
 export const progressText: Record<SummaryProgress, string> = {
   queued: 'Waiting to start…',
@@ -96,28 +97,44 @@ export async function waitForSummaryJob(
 ): Promise<SummaryResult> {
   const { apiBase, key = STORAGE_KEY, onProgress } = options;
   let lastStage: SummaryProgress | undefined;
-  const report = (stage: SummaryProgress) => {
+  let after: SummaryProgress | undefined;
+  const report = (stage: SummaryProgress, waitForChange = false) => {
+    after = waitForChange ? stage : undefined;
     if (lastStage === stage) return;
     lastStage = stage;
     onProgress?.(stage);
   };
   const deadline = Date.now() + WAIT_LIMIT_MS;
-  let interval = INITIAL_POLL_MS;
+  let backoff = 0;
+  let first = true;
   while (!signal.aborted && Date.now() < deadline) {
     if (!canPoll()) {
       await pause(signal, deadline - Date.now());
       continue;
     }
+    let interval: number;
     try {
+      const previous = after;
+      const started = Date.now();
       const result = await requestSummaryJob(job.id, job.accepted ? undefined : job.input, {
         signal,
         password: job.accepted ? undefined : password,
         regenerate: job.regenerate,
-        timeoutMs: 7_000,
+        timeoutMs: Math.min(7_000, Math.max(1, deadline - started)),
+        after,
         apiBase,
         onProgress: report,
       });
       if (result) return result;
+      // A new server holds the next read until progress changes. Keep
+      // timed polling for older servers and unexpected immediate replies.
+      interval =
+        after && (previous !== after || Date.now() - started >= ACTIVE_POLL_MS)
+          ? 0
+          : first
+            ? FIRST_CHECK_MS
+            : ACTIVE_POLL_MS;
+      backoff = 0;
       if (!job.accepted) {
         job.accepted = true;
         if (loadSummaryJob(key)?.id === job.id) rememberSummaryJob(job, key);
@@ -125,9 +142,11 @@ export async function waitForSummaryJob(
     } catch (error) {
       if (!canResumeSummaryJob(error)) throw error;
       report('reconnecting');
+      backoff = backoff ? Math.min(backoff * 2, MAX_BACKOFF_MS) : 1500;
+      interval = backoff;
     }
-    await pause(signal, Math.min(interval, deadline - Date.now()));
-    interval = Math.min(interval * 2, MAX_POLL_MS);
+    first = false;
+    if (interval > 0) await pause(signal, Math.min(interval, deadline - Date.now()));
   }
   if (signal.aborted) throw new ApiClientError('Request cancelled.', 'REQUEST_CANCELLED');
   throw new ApiClientError(

@@ -9,9 +9,11 @@ A phone-first YouTube summarizer with blunt `WATCH`, `SKIM`, or `SKIP` verdicts.
 - Accepts pasted links and Android shares from YouTube or ReVanced.
 - Uses the video's original captions, including auto-generated tracks, and writes the summary in English. No English caption track is needed.
 - Copies the full caption text directly from a video link. A fresh caption lookup uses one existing usage allowance. A repeated lookup can reuse captions in memory for up to ten minutes.
-- Gives exactly three paragraphs for transcripts up to 800 words. Longer sources use three to five based on story count, teaching themes and the space needed for evidence and caveats, keeping related developments together and separate news stories represented.
+- Shows one short line for a tiny single-point clip and three to five paragraphs for most videos. Large news roundups can show an individual heading for each story. Earlier clients can still read the three-to-five paragraph version.
+- Combines overlapping summary jobs from the same network and access level for the same video and language. Regeneration is a separate operation. Failed regeneration keeps the previous result on screen.
 - Reopens completed summaries from the shared Cloudflare cache.
-- Allows five passwordless live summary attempts or uncached transcript lookups per network each month, inside a shared monthly pool of 50.
+- Allows five guest video uses per network each month. Copy and the first regular summary of that video share one use for ten minutes in either order. The shared monthly pool of 50 and daily safety limit count each uncached operation. Regeneration is a new use.
+- Save a changed password with Done after verification. Clearing it and pressing Done returns to guest access. Closing Settings discards unconfirmed edits.
 - Keeps provider keys and the shared password on the Worker.
 - Updates the Android app from Settings and verifies every APK before installation.
 
@@ -19,9 +21,11 @@ A phone-first YouTube summarizer with blunt `WATCH`, `SKIM`, or `SKIP` verdicts.
 
 The production Wrangler configuration requires both `FETCHTRANSCRIPT_API_KEY` and `SUPADATA_API_KEY` in addition to the existing password and Gemini secrets. Supply both before deployment. Never include these keys in client builds. See `.dev.vars.example` for local settings.
 
-- With both keys, owners use FetchTranscript. Supadata handles guests and takes over for owners on exhaustion, throttling, rejected credentials, timeouts or network and server errors. Supadata requests always use native captions.
+- With both keys, owners use FetchTranscript. Supadata handles guests and takes over for owners on exhaustion, throttling, rejected credentials or explicit server failures. A slow primary has up to 18 seconds. A timeout or interrupted connection can still cost a credit, so the app marks the total as estimated and skips automatic failover until a new request. Supadata requests always use native captions.
 - If the runtime only has one of these keys, guests can still open cached summaries. Their automatic lookups cannot spend the owner's credits. If neither key is configured, the legacy TranscriptAPI key remains supported.
-- Settings shows owners the remaining caption credits and last check time for each service. Supadata supports a live balance check. FetchTranscript updates on lookups. A recorded zero skips that service until the next UTC month or 24 hours, whichever comes first, unless a newer balance is available. These are separate from the app's daily and guest quotas.
+- With a valid password, Settings shows monthly transcript credits used across both services, including guest consumption. The total uses FetchTranscript's 100-credit plan and the plan size reported by Supadata. It needs a current-month balance for each configured service. FetchTranscript updates on lookups. Supadata supports a live balance check.
+- Guests see their network's monthly usage. Owner requests bypass both guest limits. The daily safety limit still applies.
+- A recorded zero skips that caption service until the next UTC month or 24 hours, whichever comes first, unless a newer balance is available.
 - A wrong owner password stops a request. Clear the password to deliberately use guest access.
 
 ## Android

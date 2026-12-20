@@ -19,6 +19,7 @@ export interface FetchOutcome {
 }
 
 export interface RetryPolicy {
+  retryNetwork?: boolean;
   isRetryableStatus(status: number): boolean;
   /** Used when the provider does not send Retry-After. */
   defaultDelayMs: number;
@@ -75,7 +76,7 @@ export async function fetchWithOneRetry(
     }
     firstFailure = `HTTP ${firstResponse.status}`;
   } catch (error) {
-    if (!isNetworkError(error)) throw error; // includes AbortError (deadline hit)
+    if (policy.retryNetwork === false || !isNetworkError(error)) throw error; // includes AbortError (deadline hit)
     firstError = error;
     firstFailure = error instanceof Error ? error.message : String(error);
   }

@@ -1,12 +1,8 @@
-import { showBalances, hideCaptionRetry } from '../../shared/captions.js';
+import { bindSettingsUsage } from '../../shared/settings-usage.js';
+import { bindFeedback, hideCaptionRetry } from '../../shared/captions.js';
 import type { AppPlugin } from '@capacitor/app';
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import {
-  ApiClientError,
-  CURRENT_SUMMARY_OUTPUT_VERSION,
-  checkBackend,
-  connectionLabel,
-} from '../../shared/api-client.js';
+import { ApiClientError, CURRENT_SUMMARY_OUTPUT_VERSION } from '../../shared/api-client.js';
 import type { StoredSummaryResult, SummarizeInput } from '../../shared/api-client.js';
 import {
   isLegacySavedSummary,
@@ -74,7 +70,7 @@ function onCopying(active: boolean) {
 }
 const submitButton = requiredElement<HTMLButtonElement>('submit');
 const regenerateButton = requiredElement<HTMLButtonElement>('regenerate');
-const regenerateLabel = requiredElement<HTMLSpanElement>('regenerate-label');
+
 const summaryVersionNote = requiredElement<HTMLParagraphElement>('summary-version-note');
 const status = requiredElement<HTMLParagraphElement>('status');
 const result = requiredElement<HTMLElement>('result');
@@ -82,15 +78,12 @@ const cancelButton = requiredElement<HTMLButtonElement>('cancel-request');
 const retryButton = requiredElement<HTMLButtonElement>('retry-request');
 const diagnosticsButton = requiredElement<HTMLButtonElement>('copy-diagnostics');
 const errorActions = requiredElement<HTMLElement>('error-actions');
-const testConnectionButton = requiredElement<HTMLButtonElement>('test-connection');
-const connectionStatus = requiredElement<HTMLParagraphElement>('connection-status');
-const freeUserUsage = requiredElement<HTMLElement>('free-user-usage');
-const freeSharedUsage = requiredElement<HTMLElement>('free-shared-usage');
+const feedback = bindFeedback(urlInput);
+const access = bindSettingsUsage('', passwordInput, settingsDialog);
 const textSizeInput = requiredElement<HTMLSelectElement>('text-size');
 const videoPreview = requiredElement<HTMLElement>('video-preview');
 const videoThumbnail = requiredElement<HTMLImageElement>('video-thumbnail');
 const previewTitle = requiredElement<HTMLElement>('preview-title');
-const androidBuilds = requiredElement<HTMLElement>('android-builds');
 const androidUpdateStatus = requiredElement<HTMLParagraphElement>('android-update-status');
 const appUpdateAction = requiredElement<HTMLButtonElement>('app-update-action');
 const appUpdateDetail = requiredElement<HTMLParagraphElement>('app-update-detail');
@@ -121,8 +114,7 @@ let pendingWebReload = false;
 let titleVideoId: string | undefined;
 const videoTitleLookup = new LatestVideoTitleLookup('');
 
-const savedPassword = loadSavedPassword();
-passwordInput.value = savedPassword;
+access.load(loadSavedPassword());
 const savedTextSize = loadTextSize();
 textSizeInput.value = savedTextSize;
 applyTextSize(savedTextSize);
@@ -177,8 +169,6 @@ titleInput.addEventListener('input', () => {
 
 urlInput.addEventListener('paste', (event) => useYouTubeUrlFromPaste(event, urlInput));
 passwordInput.addEventListener('input', () => {
-  showBalances();
-  connectionStatus.textContent = '';
   if (
     lastFailure instanceof ApiClientError &&
     ['INVALID_PASSWORD', 'OWNER_REQUIRED'].includes(lastFailure.code)
@@ -191,13 +181,20 @@ passwordInput.addEventListener('input', () => {
 togglePasswordButton.addEventListener('click', togglePasswordVisibility);
 cancelButton.addEventListener('click', cancelFromButton);
 regenerateButton.addEventListener('click', () => void submitSummary(true));
-bindCopyTranscript('', urlInput, passwordInput, onCopying, openSettings);
+const resetTranscriptCopy = bindCopyTranscript(
+  '',
+  urlInput,
+  passwordInput,
+  onCopying,
+  openSettings,
+  access.current,
+  feedback.invalid,
+);
 retryButton.addEventListener('click', () => {
   if (pendingSummaryJob) void runPendingSummary(pendingSummaryJob);
   else void submitSummary(lastAttemptWasRegeneration);
 });
 diagnosticsButton.addEventListener('click', () => void copyDiagnostics());
-testConnectionButton.addEventListener('click', () => void testConnection());
 appUpdateAction.addEventListener('click', () => void handleAppUpdateAction());
 
 textSizeInput.addEventListener('change', () => {
@@ -208,9 +205,10 @@ textSizeInput.addEventListener('change', () => {
 
 settingsButton.addEventListener('click', () => openSettings());
 closeSettingsButton.addEventListener('click', () => settingsDialog.close());
-saveSettingsButton.addEventListener('click', () => settingsDialog.close());
+saveSettingsButton.addEventListener('click', () => void access.commit(savePassword));
 settingsDialog.addEventListener('close', () => {
-  savePassword(passwordInput.value.trim());
+  if (passwordInput.type === 'text') togglePasswordVisibility();
+
   saveTextSize(parseTextSize(textSizeInput.value));
   stopUpdaterPolling();
 });
@@ -236,9 +234,14 @@ updateConnectivity();
 if (pendingSummaryJob) void runPendingSummary(pendingSummaryJob);
 
 async function submitSummary(regenerate = false): Promise<void> {
-  if (activeRequest || copying || (!regenerate && !form.reportValidity())) return;
+  if (activeRequest || copying) return;
   const previous = regenerate ? renderedSummary : undefined;
   if (regenerate && !previous) return;
+  if (!previous && !videoIdFrom(urlInput.value.trim())) {
+    lastFailure = undefined;
+    feedback.invalid();
+    return;
+  }
   if (!navigator.onLine) {
     setStatus('Offline. Reconnect and retry.', 'error', 'offline');
     return;
@@ -266,7 +269,7 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
   if (regenerate && videoIdFrom(renderedSummary?.url ?? '') !== videoIdFrom(input.url))
     clearResult();
   const expectedVideoId = videoIdFrom(input.url);
-  const password = passwordInput.value.trim();
+  const password = access.current();
   const controller = new AbortController();
   activeRequest = controller;
   activeRequestKind = regenerate ? 'regenerate' : 'generate';
@@ -274,10 +277,12 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
   lastFailure = undefined;
   errorActions.hidden = true;
   diagnosticsButton.textContent = 'Copy diagnostics';
+  resetTranscriptCopy();
   if (!regenerate) clearResult();
+  feedback.place(regenerate);
   setBusy(true, regenerate);
   setStatus(regenerate ? 'Regenerating…' : 'Working…');
-  savePassword(password);
+  feedback.reveal();
 
   try {
     const response = await waitForSummaryJob(job, password, controller.signal, {
@@ -291,11 +296,11 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
     }
     if (settingsDialog.open) settingsDialog.close();
     const resolvedTitle = videoIdFrom(input.url) === response.videoId ? input.title?.trim() : '';
+    feedback.place();
     renderResult(response, { ...input, title: resolvedTitle || input.title });
     saveLastSummary(renderedSummary);
     clearPendingSummary();
     setStatus(regenerate ? 'Fresh summary ready.' : 'Summary ready.', 'success');
-    void refreshBackendStatus();
   } catch (error) {
     if (activeRequest !== controller) return;
     if (error instanceof ApiClientError && error.code === 'REQUEST_CANCELLED') return;
@@ -304,10 +309,15 @@ async function runPendingSummary(job: PendingSummaryJob): Promise<void> {
     retryButton.hidden = hideCaptionRetry(code);
     lastFailure = error instanceof Error ? error : new Error('Unknown client error');
     setStatus(
-      error instanceof ApiClientError ? error.message : 'Something went wrong. Try again.',
+      regenerate && renderedSummary && code === 'SUMMARY_FAILED'
+        ? 'Couldn’t regenerate. Kept your previous summary.'
+        : error instanceof ApiClientError
+          ? error.message
+          : 'Something went wrong. Try again.',
       'error',
     );
     errorActions.hidden = false;
+    feedback.reveal();
     if (code.startsWith('FREE_') || code === 'INVALID_PASSWORD' || code === 'OWNER_REQUIRED') {
       openSettings();
       passwordInput.focus();
@@ -389,9 +399,7 @@ function renderResult(
   requiredElement<HTMLParagraphElement>('reason').textContent = response.reason;
   renderDetailedSummary(
     requiredElement<HTMLElement>('summary'),
-    response.summary,
-    response.videoId,
-    response.startSeconds,
+    response.readingText ?? response.summary,
   );
   const legacy = response.outputVersion !== CURRENT_SUMMARY_OUTPUT_VERSION;
   summaryVersionNote.hidden = !legacy;
@@ -409,43 +417,9 @@ function renderResult(
 }
 
 function clearResult(): void {
+  feedback.place();
   renderedSummary = undefined;
   result.hidden = true;
-}
-
-async function testConnection(): Promise<void> {
-  const password = passwordInput.value.trim();
-  savePassword(password);
-  await refreshBackendStatus();
-}
-
-async function refreshBackendStatus(): Promise<void> {
-  const password = passwordInput.value.trim();
-  testConnectionButton.disabled = true;
-  connectionStatus.dataset.state = '';
-  showBalances();
-  connectionStatus.textContent = 'Checking…';
-  try {
-    const backend = await checkBackend('', { password, timeoutMs: 8_000 });
-    if (password !== passwordInput.value.trim()) return;
-    showBalances(backend);
-    const free = backend.freeGeneration;
-    freeUserUsage.textContent = `${free.user.remaining}/${free.user.limit} left`;
-    freeSharedUsage.textContent = `${free.shared.remaining}/${free.shared.limit} left`;
-    const wrong = password && backend.access === 'free';
-    connectionStatus.textContent = wrong
-      ? 'Incorrect owner password. Clear it for guest access.'
-      : connectionLabel(backend);
-    connectionStatus.dataset.state = wrong ? 'error' : 'success';
-  } catch (error) {
-    if (password !== passwordInput.value.trim()) return;
-    freeUserUsage.textContent = freeSharedUsage.textContent = 'Unavailable';
-    connectionStatus.textContent =
-      error instanceof ApiClientError ? error.message : 'Connection failed.';
-    connectionStatus.dataset.state = 'error';
-  } finally {
-    testConnectionButton.disabled = false;
-  }
 }
 
 async function copyDiagnostics(): Promise<void> {
@@ -543,28 +517,24 @@ function applyResolvedVideoTitle(title: string, videoId: string): void {
 }
 
 async function refreshAndroidUpdateInfo(force = false): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
   const now = Date.now();
   if (!force && now - lastVersionCheckAt < 30_000) return;
   lastVersionCheckAt = now;
 
-  const tasks: Promise<void>[] = [
+  await Promise.all([
     fetchLatestApk()
       .then((latest) => {
         if (latest) latestApk = latest;
       })
       .catch(() => undefined),
-  ];
-  if (Capacitor.isNativePlatform()) {
-    tasks.push(
-      CapacitorApp.getInfo()
-        .then((info) => {
-          const build = Number(info.build);
-          if (Number.isInteger(build) && build > 0) installedBuild = build;
-        })
-        .catch(() => undefined),
-    );
-  }
-  await Promise.all(tasks);
+    CapacitorApp.getInfo()
+      .then((info) => {
+        const build = Number(info.build);
+        if (Number.isInteger(build) && build > 0) installedBuild = build;
+      })
+      .catch(() => undefined),
+  ]);
   updateAndroidUpdateUi();
 }
 
@@ -685,6 +655,10 @@ async function installAppUpdate(session: number): Promise<void> {
 
 function updateAndroidUpdateUi(): void {
   const native = Capacitor.isNativePlatform();
+  const section = requiredElement<HTMLElement>('android-section');
+  section.classList.toggle('download-only', !native);
+  if (!native && section.parentElement?.id !== 'settings-more')
+    requiredElement('settings-more').append(section);
   const nativeUpdater = native && appUpdateState.status !== 'unsupported';
   const latestBuild = latestApk?.build ?? null;
   const updateAvailable =
@@ -699,14 +673,6 @@ function updateAndroidUpdateUi(): void {
     installedBuild !== null &&
     downloadedBuild === installedBuild;
 
-  androidBuilds.textContent = native
-    ? [installedBuild && `Installed ${installedBuild}`, latestBuild && `Latest ${latestBuild}`]
-        .filter(Boolean)
-        .join(' · ')
-    : latestBuild
-      ? `Build ${latestBuild}`
-      : '';
-
   appUpdateProgress.hidden = !nativeUpdater || appUpdateState.status !== 'downloading';
   const progress = Math.min(100, Math.max(0, Math.round(displayedDownloadProgress)));
   appUpdateProgressFill.style.width = `${progress}%`;
@@ -717,9 +683,7 @@ function updateAndroidUpdateUi(): void {
     appUpdateDetail.textContent = appUpdateState.detail;
     appUpdateDetail.dataset.state = appUpdateState.status === 'failed' ? 'error' : '';
   } else if (appUpdateState.status === 'ready' && installable) {
-    appUpdateDetail.textContent = reinstallReady
-      ? `Build ${downloadedBuild} is already installed.`
-      : `Build ${downloadedBuild} is ready to install.`;
+    appUpdateDetail.textContent = reinstallReady ? 'This version is already installed.' : '';
     appUpdateDetail.dataset.state = '';
   } else if (appUpdateState.status === 'ready') {
     appUpdateDetail.textContent = 'The saved download is outdated.';
@@ -729,6 +693,13 @@ function updateAndroidUpdateUi(): void {
     appUpdateDetail.dataset.state = '';
   }
 
+  appUpdateAction.hidden = false;
+  if (upToDate && !['downloading', 'installing'].includes(appUpdateState.status)) {
+    androidUpdateStatus.textContent = 'Up to date.';
+    appUpdateAction.hidden = true;
+    appUpdateDetail.textContent = '';
+    return;
+  }
   if (appUpdateState.status === 'downloading') {
     androidUpdateStatus.textContent = 'Downloading…';
     appUpdateAction.textContent = 'Downloading…';
@@ -739,26 +710,20 @@ function updateAndroidUpdateUi(): void {
     appUpdateAction.disabled = true;
   } else if (installable) {
     androidUpdateStatus.textContent = updateAvailable ? 'Update ready.' : 'Ready to install.';
-    appUpdateAction.textContent = reinstallReady
-      ? `Reinstall build ${downloadedBuild}`
-      : `Install build ${downloadedBuild}`;
+    appUpdateAction.textContent = reinstallReady ? 'Reinstall' : 'Install update';
     appUpdateAction.disabled = false;
   } else if (!nativeUpdater) {
-    androidUpdateStatus.textContent = latestBuild ? 'APK available.' : 'No APK published yet.';
+    androidUpdateStatus.textContent = native ? 'Use the browser to download the app.' : '';
     appUpdateAction.textContent = native ? 'Download in browser' : 'Download Android app';
     appUpdateAction.disabled = false;
   } else if (updateAvailable) {
     androidUpdateStatus.textContent = 'Update available.';
-    appUpdateAction.textContent = `Download build ${latestBuild}`;
-    appUpdateAction.disabled = false;
-  } else if (upToDate) {
-    androidUpdateStatus.textContent = 'Up to date.';
-    appUpdateAction.textContent = `Download build ${latestBuild} again`;
+    appUpdateAction.textContent = 'Download update';
     appUpdateAction.disabled = false;
   } else {
-    androidUpdateStatus.textContent = 'Installed.';
-    appUpdateAction.textContent = 'Download latest build';
-    appUpdateAction.disabled = false;
+    androidUpdateStatus.textContent =
+      latestBuild === null ? 'Update status unavailable.' : 'Installed.';
+    appUpdateAction.hidden = true;
   }
 }
 
@@ -785,7 +750,7 @@ function setBusy(busy: boolean, regenerating = false): void {
   submitButton.disabled = busy || copying || !navigator.onLine;
   submitButton.textContent = busy && !regenerating ? 'Working…' : 'Cut the BS';
   regenerateButton.disabled = busy || copying || !navigator.onLine;
-  regenerateLabel.textContent = busy && regenerating ? 'Regenerating…' : 'Regenerate';
+  regenerateButton.hidden = busy && regenerating;
   cancelButton.hidden = !busy;
   form.setAttribute('aria-busy', String(busy));
 }
@@ -891,7 +856,7 @@ function checkForWebUpdate(force = false): void {
 
 function openSettings(): void {
   if (!settingsDialog.open) settingsDialog.showModal();
-  void refreshBackendStatus();
+  void access.refresh();
   void refreshAndroidUpdateInfo();
   startUpdaterPolling();
 }

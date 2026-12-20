@@ -14,6 +14,7 @@ export interface SummaryResult {
   verdict: Verdict;
   reason: string;
   summary: string;
+  readingText?: string;
   startSeconds?: number[];
   videoId: string;
   language: string;
@@ -52,6 +53,7 @@ export interface VideoMetadata {
 interface BackendStatusBase {
   status: 'ok';
   freeGeneration: FreeGenerationStatus;
+  monthlyCredits?: { used: number; limit: number; estimated?: boolean };
   captionCheckedAt?: { fetchtranscript?: number; supadata?: number };
   captionCredits?: { fetchtranscript?: number; supadata?: number };
 }
@@ -61,11 +63,6 @@ export type BackendStatus = BackendStatusBase &
     | { access: 'owner'; dailyGeneration: GenerationUsageStatus }
     | { access: 'free'; dailyGeneration: null }
   );
-
-export function connectionLabel(status: BackendStatus) {
-  if (status.access === 'free') return 'Connected · Free';
-  return `Connected · ${status.dailyGeneration.remaining}/${status.dailyGeneration.limit} daily remaining`;
-}
 
 export class ApiClientError extends Error {
   constructor(
@@ -141,12 +138,16 @@ export type SummaryProgress = 'queued' | 'captions' | 'writing' | 'running' | 'r
 export async function requestSummaryJob(
   id: string,
   input: SummarizeInput | undefined,
-  options: SummarizeOptions & { apiBase?: string; onProgress?: (stage: SummaryProgress) => void },
+  options: SummarizeOptions & {
+    apiBase?: string;
+    after?: SummaryProgress;
+    onProgress?: (stage: SummaryProgress, waitForChange: boolean) => void;
+  },
 ): Promise<SummaryResult | undefined> {
   const payload = asObject(
     await requestVideoResult(
       options.apiBase ?? '',
-      '/api/summary-job',
+      !input && options.after ? '/api/summary-job?after=' + options.after : '/api/summary-job',
       {
         method: input ? 'POST' : 'GET',
         headers: { 'content-type': 'application/json', 'x-summary-job': id },
@@ -163,7 +164,10 @@ export async function requestSummaryJob(
   );
   if (payload?.status === 'queued' || payload?.status === 'running') {
     const stage = payload.stage;
-    options.onProgress?.(stage === 'captions' || stage === 'writing' ? stage : payload.status);
+    options.onProgress?.(
+      stage === 'captions' || stage === 'writing' ? stage : payload.status,
+      payload.waitForChange === true,
+    );
     return undefined;
   }
   if (payload?.status === 'done' && isSummaryResult(payload.result)) return payload.result;
@@ -283,7 +287,7 @@ function settleOnAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T
 
 export async function checkBackend(
   apiBase: string,
-  options: Pick<SummarizeOptions, 'password' | 'timeoutMs'> = {},
+  options: Pick<SummarizeOptions, 'password' | 'timeoutMs' | 'signal'> = {},
 ): Promise<BackendStatus> {
   const payload = await requestVideoResult(apiBase, '/api/status', { method: 'GET' }, options);
   if (!isBackendStatus(payload)) {
@@ -330,6 +334,7 @@ function isSummaryResultShape(value: unknown, allowLegacy: boolean): value is St
       candidate?.verdict === 'SKIP') &&
     isNonemptyString(candidate.reason) &&
     isNonemptyString(candidate.summary) &&
+    (candidate.readingText === undefined || isNonemptyString(candidate.readingText)) &&
     typeof candidate.videoId === 'string' &&
     /^[A-Za-z0-9_-]{11}$/u.test(candidate.videoId) &&
     typeof candidate.language === 'string' &&

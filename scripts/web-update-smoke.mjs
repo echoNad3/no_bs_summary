@@ -149,6 +149,7 @@ try {
   await reopened.locator('#result').waitFor({ state: 'visible' });
   assert.equal(await reopened.locator('#verdict').innerText(), 'SKIM');
   assert.ok(reconnectPolls >= 2);
+  assert.equal(report.checks.readAfterReconnectStage, true);
   assert.deepEqual([...reconnectJobIds], [reconnectJobId]);
   assert.equal(
     await reopened.evaluate(() => localStorage.getItem('nbs-pending-summary-job')),
@@ -245,11 +246,11 @@ async function checkAndroidUpdater(page, baseUrl) {
   await page.waitForTimeout(600);
   assert.equal(await page.evaluate(() => window.checks), 2);
   await page.evaluate(() => window.finishDownload());
-  await page.getByText('Install build 24', { exact: true }).waitFor();
+  await page.getByText('Install update', { exact: true }).waitFor();
   await action.click();
   await page.getByText('Installer opened', { exact: true }).waitFor();
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await page.getByText('Install build 24', { exact: true }).waitFor();
+  await page.getByText('Install update', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.checks), 3);
 
   await page.locator('#close-settings').click();
@@ -259,7 +260,7 @@ async function checkAndroidUpdater(page, baseUrl) {
   await settings.click();
   await page.waitForFunction(() => window.checks === 5);
   await page.evaluate(() => window.resolveStale());
-  assert.equal(await action.innerText(), 'Install build 24');
+  assert.equal(await action.innerText(), 'Install update');
 }
 
 async function installUpdateRecorder(page, marker) {
@@ -314,6 +315,8 @@ function createStaticServer() {
           }
         } else {
           reconnectPolls += 1;
+          if (reconnectPolls === 1)
+            report.checks.readAfterReconnectStage = url.searchParams.get('after') === 'writing';
         }
         if (!id || id !== reconnectJobId) {
           response.writeHead(409).end();
@@ -326,7 +329,10 @@ function createStaticServer() {
         response.setHeader('Content-Type', 'application/json');
         if (canFinishReconnectJob)
           response.end(JSON.stringify({ status: 'done', result: fixture }));
-        else response.writeHead(202).end(JSON.stringify({ status: 'running' }));
+        else
+          response
+            .writeHead(202)
+            .end(JSON.stringify({ status: 'running', stage: 'writing', waitForChange: true }));
         return;
       }
       summaryRequests += 1;

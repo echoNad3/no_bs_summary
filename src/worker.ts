@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DurableObject } from 'cloudflare:workers';
 import {
   captionServiceCreditsExhausted,
@@ -37,7 +38,7 @@ import {
   GEMINI_PROMPT_VERSION,
   GeminiSummaryProvider,
 } from './summary/gemini.js';
-import { HostedCaptions, supadataRemaining, type CaptionProvider } from './transcript/hosted.js';
+import { HostedCaptions, supadataBalance, type CaptionProvider } from './transcript/hosted.js';
 import { TranscriptApiProvider } from './transcript/transcriptapi.js';
 import { DEFAULT_END_TO_END_TIMEOUT_MS } from './config.js';
 import { fetchYouTubeVideoMetadata } from './video-metadata.js';
@@ -310,6 +311,7 @@ async function rawTranscript(
         (async () => {
           const requestTime = now();
           const quota = await generationQuotaRequestFor(request, env, requestTime);
+          if (reservationId) quota.pair = videoPair(quota.userKey, id.data, 'copy');
           await consumeGenerationQuota(quota, env, deps, requestTime, access, reservationId);
         })(),
         context,
@@ -335,6 +337,7 @@ async function rawTranscript(
         }),
       );
     }
+    if (reservationId) await completeFree(env, deps, reservationId);
     return json(200, { text: result.rawText, language: result.language }, headers);
   } catch (error) {
     if (error instanceof ProductError) throw error;
@@ -449,6 +452,11 @@ async function runSummary(
     beforeGenerate: async () => {
       const requestTime = now();
       const quota = await getQuota(requestTime);
+      if (reservationId) {
+        const parsed = parseSummaryRequest(input);
+        if (!parsed.input.regenerate && parsed.input.language.toLowerCase() === 'en')
+          quota.pair = videoPair(quota.userKey, parsed.videoId, 'summary');
+      }
       await consumeGenerationQuota(quota, env, deps, requestTime, access, reservationId);
       reserved = true;
     },
@@ -461,6 +469,7 @@ async function runSummary(
   let result: SummarizeResponse;
   try {
     result = await service.summarize(input, requestOptions);
+    if (reserved && reservationId) await completeFree(env, deps, reservationId);
   } catch (error) {
     if (reserved && reservationId && isRefundableSummaryFailure(error)) {
       await refundFreeAllowance(env, deps, reservationId);
@@ -487,6 +496,26 @@ async function runSummary(
   return diagnostic
     ? { ...result, delivery: { summaryCacheHit: diagnostic.summaryCacheHit, requestMs } }
     : result;
+}
+
+function videoPair(userKey: string, id: string, action: 'copy' | 'summary') {
+  return {
+    key: createHash('sha256')
+      .update(userKey + ':' + id)
+      .digest('hex'),
+    action,
+  };
+}
+async function completeFree(env: WorkerEnv, deps: WorkerDeps, id: string) {
+  const run = createRequestContext(500);
+  try {
+    const task = generationQuotaClient(env, deps).completeFree?.(id);
+    if (task) await withinDeadline(task, run.context);
+  } catch {
+    console.warn('Guest video pairing unavailable');
+  } finally {
+    run.dispose();
+  }
 }
 
 async function refundFreeAllowance(env: WorkerEnv, deps: WorkerDeps, reservationId: string) {
@@ -516,6 +545,8 @@ function isRefundableSummaryFailure(error: unknown): boolean {
 }
 
 interface SummaryJobStart {
+  // Jobs already queued during an upgrade may not have their own ID here.
+  jobId?: string;
   input: SummarizeRequest;
   userKey: string;
   access: QuotaAccess;
@@ -524,6 +555,7 @@ interface SummaryJobStart {
 
 type SummaryJobState = { requestId: string; expiresAt: number } & (
   | { status: 'queued'; start: SummaryJobStart }
+  | { status: 'linked'; leader: string }
   | { status: 'running'; startedAt: number; stage?: 'captions' | 'writing' }
   | { status: 'done'; result: Awaited<ReturnType<typeof runSummary>> }
   | {
@@ -535,6 +567,42 @@ type SummaryJobState = { requestId: string; expiresAt: number } & (
 );
 
 const JOB_RECORD = 'job';
+const ACTIVE_RECORD = 'active';
+type ActiveJob = { id: string; until: number };
+
+// Use the existing namespace, with a separate non-public name per scope.
+// The client keeps its own random job capability, even when it joins a job.
+async function jobCoordinator(env: WorkerEnv, start: SummaryJobStart) {
+  if (!start.jobId || !env.SUMMARY_JOBS) return;
+  const { videoId } = parseSummaryRequest(start.input);
+  const scope = JSON.stringify([
+    start.access,
+    videoId,
+    start.input.language.toLowerCase(),
+    start.input.regenerate,
+    env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL,
+    GEMINI_PROMPT_VERSION,
+  ]);
+  const key = createHash('sha256')
+    .update(start.userKey + scope)
+    .digest('hex');
+  const request = (method: string) =>
+    env
+      .SUMMARY_JOBS!.getByName('active-' + key)
+      .fetch(new Request('https://summary-job.internal/active', { method, body: start.jobId }));
+  const r = await request('PUT');
+  if (!r.ok)
+    throw new ProductError(503, 'JOBS_UNAVAILABLE', 'Could not start the summary. Try again.');
+  return {
+    leader: await r.text(),
+    release: async () => {
+      const res = await request('DELETE');
+      await res.text();
+    },
+  };
+}
+const MAX_JOB_LISTENERS = 8;
+const JOB_WAIT_MS = 3000;
 const JOB_RETENTION_MS = 24 * 60 * 60 * 1000;
 const JOB_WATCHDOG_MS = 120_000;
 
@@ -562,14 +630,23 @@ async function summaryJob(
     ]);
     body = JSON.stringify({
       input,
+      jobId: id,
       userKey,
       access,
       requestId: deps.requestId,
     });
   }
   // The random job ID is a capability. It stays out of URLs and server logs.
+  const after = new URL(request.url).searchParams.get('after');
   const response = await env.SUMMARY_JOBS.getByName(id).fetch(
-    new Request('https://summary-job.internal', { method: request.method, body }),
+    new Request('https://summary-job.internal', {
+      method: request.method,
+      body,
+      headers:
+        after && ['queued', 'running', 'captions', 'writing'].includes(after)
+          ? { 'x-after-stage': after }
+          : {},
+    }),
   );
   const result = new Response(response.body, response);
   result.headers.set('Cache-Control', 'no-store');
@@ -578,7 +655,47 @@ async function summaryJob(
 }
 
 export class SummaryJob extends DurableObject<RuntimeEnv> {
+  // A listener is only a wake-up signal. The durable record remains authoritative
+  // if the mobile client disconnects, the instance restarts, or the timer wins.
+  private readonly listeners = new Set<() => void>();
+
+  private waitForChange(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.listeners.delete(finish);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, JOB_WAIT_MS);
+      this.listeners.add(finish);
+      signal.addEventListener('abort', finish, { once: true });
+      if (signal.aborted) finish();
+    });
+  }
+  private notifyChange() {
+    for (const finish of this.listeners) finish();
+  }
+
+  private async coordinate(request: Request) {
+    const id = await request.text();
+    const leader = await this.ctx.storage.transaction(async (tx) => {
+      const active = await tx.get<ActiveJob>(ACTIVE_RECORD);
+      if (request.method === 'DELETE') {
+        if (active?.id === id) await tx.delete(ACTIVE_RECORD);
+        return '';
+      }
+      if (active && active.until > Date.now()) return active.id;
+      const until = Date.now() + JOB_WATCHDOG_MS;
+      await tx.put(ACTIVE_RECORD, { id, until });
+      await tx.setAlarm(until);
+      return id;
+    });
+    return new Response(leader);
+  }
+
   override async fetch(request: Request): Promise<Response> {
+    if (request.method === 'PUT' || request.method === 'DELETE') return this.coordinate(request);
     const storage = this.ctx.storage;
     let state: SummaryJobState | undefined;
     if (request.method === 'POST') {
@@ -598,6 +715,17 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
       });
     } else {
       state = await storage.get<SummaryJobState>(JOB_RECORD);
+      const after = request.headers.get('x-after-stage');
+      if (
+        state &&
+        state.expiresAt > Date.now() &&
+        this.listeners.size < MAX_JOB_LISTENERS &&
+        (state.status === 'queued' || state.status === 'running') &&
+        after === (state.status === 'running' ? (state.stage ?? 'running') : state.status)
+      ) {
+        await this.waitForChange(request.signal);
+        state = await storage.get<SummaryJobState>(JOB_RECORD);
+      }
     }
     if (!state || state.expiresAt <= Date.now()) {
       return json(404, {
@@ -606,6 +734,14 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
           message: 'This summary job expired or could not be found.',
         },
       });
+    }
+    if (state.status === 'linked') {
+      const after = request.headers.get('x-after-stage');
+      return this.env.SUMMARY_JOBS.getByName(state.leader).fetch(
+        new Request('https://summary-job.internal', {
+          headers: after ? { 'x-after-stage': after } : {},
+        }),
+      );
     }
     const headers: Record<string, string> = { 'X-Request-Id': state.requestId };
     if (state.status === 'failed') {
@@ -619,6 +755,7 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
       {
         status: state.status,
         stage: state.status === 'running' ? state.stage : undefined,
+        waitForChange: this.listeners.size < MAX_JOB_LISTENERS,
       },
       headers,
     );
@@ -627,13 +764,19 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
   override async alarm(): Promise<void> {
     const storage = this.ctx.storage;
     const state = await storage.get<SummaryJobState>(JOB_RECORD);
-    if (!state) return;
+    if (!state) {
+      await storage.transaction(async (tx) => {
+        const active = await tx.get<ActiveJob>(ACTIVE_RECORD);
+        if (active && active.until <= Date.now()) await tx.delete(ACTIVE_RECORD);
+      });
+      return;
+    }
     const now = Date.now();
     if (state.expiresAt <= now) {
       await storage.delete(JOB_RECORD);
       return;
     }
-    if (state.status === 'done' || state.status === 'failed') {
+    if (state.status === 'done' || state.status === 'failed' || state.status === 'linked') {
       await storage.setAlarm(state.expiresAt);
       return;
     }
@@ -662,19 +805,29 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
       await transaction.put(JOB_RECORD, running);
       await transaction.setAlarm(now + JOB_WATCHDOG_MS);
     });
+    this.notifyChange();
     const deps: WorkerDeps = {
       requestId: state.requestId,
       waitUntil: (operation) => this.ctx.waitUntil(operation),
     };
     let terminal: SummaryJobState;
+    let coordinator: Awaited<ReturnType<typeof jobCoordinator>>;
     try {
+      coordinator = await jobCoordinator(this.env, start);
+      if (coordinator && coordinator.leader !== start.jobId) {
+        await this.finish({ ...base, status: 'linked', leader: coordinator.leader });
+        return;
+      }
       const result = await runSummary(
         start.input,
         this.env,
         deps,
         start.access,
         (requestTime) => quotaForUser(this.env, requestTime, start.userKey),
-        async (stage) => storage.put(JOB_RECORD, { ...running, stage }),
+        async (stage) => {
+          await storage.put(JOB_RECORD, { ...running, stage });
+          this.notifyChange();
+        },
       );
       terminal = { ...base, status: 'done', result };
     } catch (error) {
@@ -698,6 +851,10 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
         error: { code: failure.code, message: failure.message },
       };
     }
+    // Release before advertising completion so an immediate Retry cannot
+    // attach itself to a failed predecessor. Abandoned claims expire too.
+    if (coordinator && coordinator.leader === start.jobId)
+      await coordinator.release().catch(() => console.warn('Job coordination cleanup deferred'));
     await this.finish(terminal);
   }
 
@@ -706,6 +863,7 @@ export class SummaryJob extends DurableObject<RuntimeEnv> {
       await transaction.put(JOB_RECORD, state);
       await transaction.setAlarm(state.expiresAt);
     });
+    this.notifyChange();
   }
 }
 
@@ -762,14 +920,14 @@ async function consumeGenerationQuota(
     throw new ProductError(
       429,
       'FREE_GLOBAL_LIMIT_REACHED',
-      `The shared pool of ${free.shared.limit} free summaries is used up for this month. Use the main password or wait for the monthly reset.`,
+      `The shared guest allowance is used up this month. Saved summaries still work.`,
       retryAfterSeconds,
     );
   }
   throw new ProductError(
     429,
     'FREE_USER_LIMIT_REACHED',
-    `You have used all ${free.user.limit} free summaries for this month. Use the main password or wait for the monthly reset.`,
+    `This network reached its limit of ${free.user.limit} guest videos this month. Saved summaries still work.`,
     retryAfterSeconds,
   );
 }
@@ -939,7 +1097,9 @@ async function serveAsset(request: Request, env: WorkerEnv): Promise<Response> {
 }
 
 type CaptionSource = 'supadata' | 'fetchtranscript';
-type Balance = { remaining: number; checkedAt: number };
+type Balance = { remaining: number; checkedAt: number; limit?: number };
+// The owner's free plan reports only a remaining balance, on transcript responses.
+const FETCHTRANSCRIPT_MONTHLY_CREDITS = 100;
 const balanceKey = (source: CaptionSource) => 'caption-balance:v2:' + source;
 
 async function lastBalance(
@@ -961,11 +1121,21 @@ async function lastBalance(
     /* A balance read must never prevent a caption lookup. */
   }
 }
-function recordBalance(env: WorkerEnv, deps: WorkerDeps, source: CaptionSource, remaining: number) {
+function recordBalance(
+  env: WorkerEnv,
+  deps: WorkerDeps,
+  source: CaptionSource,
+  remaining: number,
+  limit?: number,
+) {
   const checkedAt = (deps.now ?? Date.now)();
-  const write = env.SUMMARIES.put(balanceKey(source), JSON.stringify({ remaining, checkedAt }), {
-    expirationTtl: 35 * 86400,
-  }).catch(() => undefined);
+  const write = env.SUMMARIES.put(
+    balanceKey(source),
+    JSON.stringify({ remaining, checkedAt, limit }),
+    {
+      expirationTtl: 35 * 86400,
+    },
+  ).catch(() => undefined);
   deps.waitUntil?.(write);
 }
 async function creditStatus(env: WorkerEnv, deps: WorkerDeps) {
@@ -973,16 +1143,68 @@ async function creditStatus(env: WorkerEnv, deps: WorkerDeps) {
   if (!key && !env.FETCHTRANSCRIPT_API_KEY?.trim()) return {};
   const run = createRequestContext(3500);
   try {
-    const [live, ft, last] = await Promise.all([
-      key ? supadataRemaining(key).catch(() => undefined) : undefined,
+    const [live, ft, last, uncertainAt] = await Promise.all([
+      key ? supadataBalance(key).catch(() => undefined) : undefined,
       env.FETCHTRANSCRIPT_API_KEY?.trim()
         ? lastBalance(env, 'fetchtranscript', run.context)
         : undefined,
       key ? lastBalance(env, 'supadata', run.context) : undefined,
+      env.FETCHTRANSCRIPT_API_KEY?.trim()
+        ? withinDeadline(env.SUMMARIES.get('caption-unconfirmed'), run.context, 400).catch(
+            () => undefined,
+          )
+        : undefined,
     ]);
-    if (live !== undefined && live !== last?.remaining) recordBalance(env, deps, 'supadata', live);
+    const now = (deps.now ?? Date.now)();
+    const today = new Date(now);
+    const start = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1);
+    const currentMonth = (record?: Balance): record is Balance =>
+      !!record && record.checkedAt >= start && record.checkedAt <= now;
+    if (
+      live &&
+      (live.remaining !== last?.remaining || live.limit !== last?.limit || !currentMonth(last))
+    )
+      recordBalance(env, deps, 'supadata', live.remaining, live.limit);
+    // Sum only complete balances for this month. A missing provider is not
+    // the same as an empty account or an unused allowance.
+    const accounts = [
+      ...(env.FETCHTRANSCRIPT_API_KEY?.trim()
+        ? [
+            currentMonth(ft)
+              ? { remaining: ft.remaining, limit: FETCHTRANSCRIPT_MONTHLY_CREDITS }
+              : undefined,
+          ]
+        : []),
+      ...(key ? [live ?? (currentMonth(last) ? last : undefined)] : []),
+    ];
+    let used = 0,
+      limit = 0;
+    for (const account of accounts) {
+      if (
+        !account?.limit ||
+        !Number.isSafeInteger(account.limit) ||
+        account.remaining > account.limit
+      ) {
+        limit = 0;
+        break;
+      }
+      used += account.limit - account.remaining;
+      limit += account.limit;
+    }
     return {
-      captionCredits: { supadata: live ?? last?.remaining, fetchtranscript: ft?.remaining },
+      monthlyCredits: limit
+        ? {
+            used,
+            limit,
+            ...((key && !live) || Number(uncertainAt) > (ft?.checkedAt ?? 0)
+              ? { estimated: true }
+              : {}),
+          }
+        : undefined,
+      captionCredits: {
+        supadata: live?.remaining ?? last?.remaining,
+        fetchtranscript: ft?.remaining,
+      },
       captionCheckedAt: {
         supadata: live === undefined ? last?.checkedAt : (deps.now ?? Date.now)(),
         fetchtranscript: ft?.checkedAt,
@@ -1011,6 +1233,12 @@ function captionProvider(env: WorkerEnv, access: QuotaAccess, deps: WorkerDeps):
           now - record.checkedAt < 86400000 &&
           new Date(now).getUTCMonth() === new Date(record.checkedAt).getUTCMonth()
         );
+      },
+      () => {
+        const task = env.SUMMARIES.put('caption-unconfirmed', String((deps.now ?? Date.now)()), {
+          expirationTtl: 35 * 86400,
+        }).catch(() => undefined);
+        deps.waitUntil?.(task);
       },
     );
   }

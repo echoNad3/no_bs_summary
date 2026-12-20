@@ -15,10 +15,24 @@ function processTotals(fragments: SourceFragment[]) {
   return totals;
 }
 
-function amountPattern(amount: string) {
+// Common caption error: the end of "miljonu" runs into "eiro".
+// Bind the currency to this exact amount, never to another fee nearby.
+function explicitEuros(text: string, amount: string) {
+  const [number, scale] = amount.split(' ');
+  const unit =
+    scale === 'million' ? '(?:million|miljon[\\p{L}]{0,2}?)' : '(?:billion|miljard[\\p{L}]{0,2}?)';
+  const total = '(?<![\\d.,])' + number!.replace('.', '[.,]') + '\\s*' + unit;
+  return new RegExp('(?:€\\s*' + total + '\\b|' + total + '\\s*(?:euros?|eiro|iro)\\b)', 'iu').test(
+    text,
+  );
+}
+
+function amountPattern(amount: string, allowCurrency = true) {
   const [number, scale] = amount.split(' ');
   const unit = scale === 'million' ? '(?: million|m)' : '(?: billion|bn)';
-  return '(?<![\\d.,])[$€£]? ?' + number!.replace('.', '[.,]') + unit + '\\b';
+  return (
+    '(?<![\\d.,])' + (allowCurrency ? '[$€£]? ?' : '') + number!.replace('.', '[.,]') + unit + '\\b'
+  );
 }
 
 function misassignedFee(amount: string) {
@@ -145,6 +159,10 @@ function decisionCues(fragments: SourceFragment[], source: string) {
     return [];
   const checks: [RegExp, string][] = [
     [
+      /\b(?:denies|denied)\b|noliedz\p{L}*/iu,
+      'Preserve the denial, who made it, exactly what action they denied and the reason or legal limit they gave. Use their name or stated role.',
+    ],
+    [
       /\b(?:negotiating (?:team|group)|negotiation (?:team|group)|talks with)\b|sarunu grup\p{L}*/iu,
       'State who is leading negotiations and with whom. Distinguish the confirmed mandate from possible outcomes.',
     ],
@@ -158,11 +176,11 @@ function decisionCues(fragments: SourceFragment[], source: string) {
     ],
     [
       /\bconsult(?:ants?|ancy|ing)\b|konsultant\p{L}*/iu,
-      'Keep the contrast between earlier criticism and any renewed hiring of consultants. Verify whether the new price is public. Do not imply the old price is the new fee.',
+      'If consultants are being hired again despite earlier criticism, include both that reversal AND whether the new fee was disclosed. Do not imply the old price is the new fee.',
     ],
     [
       /\b(?:exceeded|surpassed|missed|fell short of|disputed)\b[^.!?]{0,60}\b(?:targets?|expectations?|goals?|results?)\b|pārsnie\p{L}*|neapmierin\p{L}*/iu,
-      'Check who criticized the results. Distinguish the owners from the government. Pair their position with the response about targets. Dissatisfaction alone does not mean anyone said targets were missed.',
+      'Check who criticized the results. Give the financial dispute its OWN fact card citing this passage, with both the owners’ criticism and the company’s response about targets. Never attach it to the opening as a distant qualification. Dissatisfaction alone does not mean anyone said targets were missed.',
     ],
     [
       /\b(?:deadline|within \w+ (?:days|weeks|months)|by next \w+)\b|jāiesniedz|mēnešu laikā|līdz nākam\p{L}*/iu,
@@ -188,6 +206,13 @@ export function prepareDecisions(included: SourceFragment[], source: string) {
   const totals = processTotals(included);
   const schedule = decisionSchedule(included);
   const meeting = meetingOutcome(included);
+  const denial =
+    meeting &&
+    included.find(({ text }) =>
+      /\bden(?:ies|ied) (?:having )?order(?:ing|ed)|noliedz\p{L}*[^.!?]{0,80}\brīkojumu\b/iu.test(
+        text,
+      ),
+    );
   const mandate = included.find(
     ({ text }) =>
       /\bnegotiat(?:ing|ion) (?:team|group)\b|sarunu grup\p{L}*/iu.test(text) &&
@@ -205,6 +230,7 @@ export function prepareDecisions(included: SourceFragment[], source: string) {
     totals,
     schedule,
     meeting,
+    denial,
     mandate,
     declined,
     decisions: [
@@ -214,9 +240,9 @@ export function prepareDecisions(included: SourceFragment[], source: string) {
               meeting.start +
               ' and S' +
               meeting.end +
-              ' — Lead with the approximate turnout (' +
+              ' — Lead with the approximate turnout in digits (' +
               meeting.count +
-              '), the main question and the lack of clear answers. Cite both fragments.',
+              '), what triggered the meeting, the main question and the lack of clear answers. Cite both fragments.',
           ]
         : []),
       ...(schedule ? [scheduleHint(schedule)] : []),
@@ -227,7 +253,7 @@ export function prepareDecisions(included: SourceFragment[], source: string) {
           (id) =>
             'S' +
             id +
-            ' — An investor declined comment. If one side says “we” without identification, call them the other party. Never fill in a name from adjoining negotiations, even when a company seems likely.',
+            ' — An investor declined comment. If a speaker says "we" without identification, report the proposal without naming the speaker. Never infer an investor or co-owner from adjacent negotiations. Preserve all supported options for control.',
         ),
       ...totals
         .slice(-4)
@@ -237,7 +263,17 @@ export function prepareDecisions(included: SourceFragment[], source: string) {
             id +
             ' — ' +
             amount +
-            ' is the WHOLE process or project total. Name the project. State the currency and preserve whether the figure is projected or already paid. Discuss fees separately, including any undisclosed future price.',
+            ' is the WHOLE process or project total. Write "The entire project ' +
+            (/izmaksāšot|(?:will|would|is expected to) cost/iu.test(
+              included.find((f) => f.id === id)!.text,
+            )
+              ? 'is expected to cost '
+              : 'cost ') +
+            amount +
+            (explicitEuros(included.find((f) => f.id === id)!.text, amount)
+              ? ' euros'
+              : ' [stated currency]') +
+            ' in total." Use a separate sentence for consultants. Never assign that total to a fee.',
         ),
     ],
   };
@@ -271,7 +307,18 @@ function scheduleHint({
 export function decisionGaps(prepared: DecisionContext, prose: string) {
   if (!prepared.decisions.length) return [];
   const gaps: string[] = [];
-  const { schedule, meeting } = prepared;
+  const { schedule, meeting, denial } = prepared;
+  if (
+    denial &&
+    !/\b(?:den(?:y|ied|ies)|(?:did not|didn't) order|never ordered|gave no order|rejected (?:the )?(?:accusation|claim))\b/iu.test(
+      prose,
+    )
+  )
+    gaps.push(
+      'S' +
+        denial.id +
+        ' — Add who denied giving an order, the precise action denied, and any legal limit they cited.',
+    );
   if (
     prepared.mandate &&
     !/\b(?:negotiat\w*|talks?|discuss\w*|working group|task force)\b/iu.test(prose)
@@ -283,7 +330,7 @@ export function decisionGaps(prepared: DecisionContext, prose: string) {
   if (
     meeting &&
     (!new RegExp('\\b' + meeting.count + '\\b').test(prose) ||
-      !/\b(?:unanswered|no (?:clear |firm |direct |concrete )?answers?|without (?:a |any )?(?:clear |firm |direct |concrete )?answers?|failed to answer|did (?:not|n't) (?:answer|explain)|left (?:them |it )?unclear)\b/iu.test(
+      !/\b(?:unanswered|no (?:clear |firm |direct |concrete |specific )?(?:answers?|responses?)|without (?:a |any )?(?:clear |firm |direct |concrete |specific )?(?:answers?|responses?)|failed to answer|did (?:not|n't) (?:answer|explain)|left (?:them |it )?unclear)\b/iu.test(
         prose,
       ))
   )
@@ -292,9 +339,11 @@ export function decisionGaps(prepared: DecisionContext, prose: string) {
         meeting.start +
         ' and S' +
         meeting.end +
-        ' — Keep the approximate turnout of ' +
-        meeting.count +
-        ' and specify what went unanswered.',
+        (new RegExp('\\b' + meeting.count + '\\b').test(prose)
+          ? ' — Specify which questions went unanswered. Do not repeat the turnout.'
+          : ' — Keep the approximate turnout of ' +
+            meeting.count +
+            ' and specify what went unanswered.'),
     );
   if (
     schedule &&
@@ -342,7 +391,7 @@ export function decisionGaps(prepared: DecisionContext, prose: string) {
     if (
       /consultant\w*|konsultant\p{L}*/iu.test(text) &&
       /undisclosed|not disclosed|neatklāj/iu.test(text) &&
-      !/\b(?:undisclosed|unknown|not (?:yet )?(?:disclos\w*|reveal\w*|public|known)|no (?:fee|price|cost))\b/iu.test(
+      !/\b(?:undisclosed(?! consultants?\b)|unannounced|unreported|unknown|without (?:disclosing|(?:an? )?(?:publicly )?(?:disclosed|announced|published) (?:fee|cost|price|amount)s?)|not (?:yet )?(?:disclos\w*|reveal\w*|announc\w*|made public|public|known)|no (?:fee|price|cost))\b/iu.test(
         prose,
       )
     )
@@ -377,10 +426,43 @@ export function checkDecisions(
   textFromFragments: (ids: number[]) => string,
 ) {
   const issues: string[] = [];
+  for (const topic of value.topics) {
+    // The fee may be undisclosed even though the appointment is public.
+    if (!/\bundisclosed consultants?\b/iu.test(topic.text)) continue;
+    const excerpt = textFromFragments(topic.evidence);
+    if (
+      /(?:piesaistīs konsultantu[.!?]\s+Cik tas izmaksās,? (?:šodien )?neatklāj|consultant.{0,50}(?:cost|fee).{0,14}undisclosed)/iu.test(
+        excerpt,
+      )
+    ) {
+      topic.text = topic.text.replace(
+        /\bundisclosed consultants?\b/iu,
+        (match) => match.replace(/^undisclosed /iu, '') + ' at an undisclosed cost',
+      );
+    }
+  }
   if (prepared.meeting) {
     const { start, count } = prepared.meeting;
-    for (const topic of value.topics) {
+    for (const [index, topic] of value.topics.entries()) {
       if (!topic.evidence.includes(start)) continue;
+      // The meeting outcome often starts by repeating the attendance.
+      // Keep the entire outcome when the same gathering was just introduced.
+      const prior = value.topics[index - 1];
+      const repeated =
+        /^(?:about|around|approximately|roughly) (\d+) (employees|residents|workers|people) met (?:the )?(prime minister|mayor|president), but the meeting ended (without [^.!?]+\.)$/iu.exec(
+          topic.text,
+        );
+      if (
+        repeated &&
+        repeated[1] === count &&
+        prior?.evidence.includes(start) &&
+        topic.evidence.includes(prepared.meeting.end) &&
+        new RegExp(
+          '\\b' + count + ' (?:[\\p{L}-]+ )?' + repeated[2] + '\\b[^.!?]*\\b' + repeated[3] + '\\b',
+          'iu',
+        ).test(prior.text)
+      )
+        topic.text = 'The meeting ended ' + repeated[4];
       topic.text = topic.text.replace(
         new RegExp('^' + count + ' (?=employees|people|workers|staff|residents|protesters)', 'u'),
         'About ' + count + ' ',
@@ -443,6 +525,23 @@ export function checkDecisions(
     );
     if (!nearDeclined && !performance) continue;
     const cited = textFromFragments(topic.evidence);
+    if (/īpašnieku izvirzītos mērķus|targets set by (?:the )?owners/iu.test(cited))
+      topic.text = topic.text.replace(
+        /\btargets set by management\b/iu,
+        'targets set by the owners',
+      );
+    // Do not let a trailing clause transfer criticism of an announcement
+    // to the company responding to a different criticism.
+    if (
+      performance &&
+      /(?:owners received criticism|owners were criticized|īpašnieki saņēmuši arī kritiku)[^.!?]{0,80}(?:announc|paziņots)/iu.test(
+        cited,
+      )
+    )
+      topic.text = topic.text.replace(
+        /\b(targets|goals) and received criticism (?:over|for) ((?:the )?(?:layoff|dismissal) announcements?)\.$/iu,
+        '$1. The owners faced criticism over $2.',
+      );
     const missed =
       /\b(?:missed|fell short of|failed to (?:meet|reach)) (?:\w+ ){0,3}(?:targets|goals)\b/iu.test(
         topic.text,
@@ -486,11 +585,11 @@ export function checkDecisions(
           'One proposal would merge',
         )
         .replace(
-          /^(One proposal would merge [^.!?]+), asserting that /u,
+          /^(One proposal would merge [^.!?]+), (?:asserting|arguing|insisting) that /u,
           '$1. Under that proposal, ',
         )
         .replace(
-          /\b(the state or )(?:an? |the )?(?:private |potential )?investor\b/iu,
+          /\b(the state or )(?:an? |the )?(?:private |potential )?investors?\b/iu,
           '$1the other party',
         );
       // "Either the state or us" identifies two possibilities, but says
@@ -503,6 +602,15 @@ export function checkDecisions(
         // Only neutralize a name in the exact alternative described above.
         topic.text = topic.text
           .replace(
+            /^(?:(?:an? |the )?(?:potential |unnamed |unidentified |private )?investors?|a representative for the other party|the other party) (?:insisted|stated|said|argued) that ([^.!?,]{1,60}) (?:must|should) merge(?:, (?:with|requiring) either| and(?: that)?(?: either)?) the state or (?:the other party|them|themselves) (?:taking|gaining|to gain|must gain) control(?: of the (?:merged|combined) (?:business|company|entity))?\.$/iu,
+            'One proposal would merge $1, with either the state or the other party in control.',
+          )
+          .replace(
+            /\bthe state or (?:to )?them(?= (?:must|would|could) gain control|[.]?$)/iu,
+            (phrase) =>
+              /\bcontrol\b/iu.test(topic.text) ? 'the state or the other party' : phrase,
+          )
+          .replace(
             /, seeking (?:government|state) or investor control of the (?:merged|combined) (?:company|entity)\b/iu,
             ', with either the state or the other party in control',
           )
@@ -511,7 +619,7 @@ export function checkDecisions(
             'the state or the other party gaining control',
           )
           .replace(
-            /\bthe state or (?:a|the) private (?:entity|party|partner)\b/giu,
+            /\bthe state or (?:a|the) private (?:entity|party|partner|co-owner)\b/giu,
             'the state or the other party',
           )
           .replace(
@@ -525,6 +633,13 @@ export function checkDecisions(
           .replace(
             /\bthe state or \p{Lu}[\p{L}-]+(?= (?:gains?|takes?|holds?|gaining|taking|holding|would gain|would take) (?:majority )?control\b)/gu,
             'the state or the other party',
+          )
+          .replace(
+            /\beither the state or (\p{Lu}[\p{L}-]+)(?= (?:must|should|could|would) (?:gain|obtain|take|have) control\b|[,.]|$)/gu,
+            (phrase, name: string) =>
+              cited.includes(name) || !/\bcontrol\b/iu.test(topic.text)
+                ? phrase
+                : 'either the state or the other party',
           );
       }
     }
@@ -540,7 +655,11 @@ export function checkDecisions(
       );
       continue;
     }
-    if (!INVESTOR_STATEMENT.test(topic.text)) continue;
+    if (
+      !INVESTOR_STATEMENT.test(topic.text) &&
+      !/\binvestors? and [\p{L}-]+ (?:stated|said|proposed|suggested)\b/iu.test(topic.text)
+    )
+      continue;
     if (!INVESTOR_STATEMENT.test(cited))
       issues.push(
         'Topic ' +
@@ -553,9 +672,54 @@ export function checkDecisions(
     // Keep an explicit forecast a forecast, even when compression changes
     // "expected to cost" into a claim about a completed payment.
     const source = textFromFragments([id]);
+    // Narrow a mislabelled project cost only when the cited source fixes
+    // both the amount and the scope. Standalone claims about fees still fail.
+    if (prepared.totals.length === 1) {
+      const component = new RegExp(
+        '\\b((?:process|project|attempt to (?:buy|purchase|acquire) [^.!?]{1,55}) cost ' +
+          amountPattern(amount) +
+          '(?: (?:euros?|dollars?|pounds?))?) in consult(?:ant|ancy|ing) fees(?=[.,;]|$)',
+        'iu',
+      );
+      for (const topic of value.topics) {
+        if (!topic.evidence.includes(id)) continue;
+        topic.text = topic.text.replace(component, '$1 in total');
+        if (
+          /consultant|konsultant/iu.test(source) &&
+          !/mostly|majority|primarily|mainly|largely|lielāko daļu|galvenokārt/iu.test(source)
+        )
+          topic.text = topic.text.replace(
+            new RegExp(
+              '(' +
+                amountPattern(amount) +
+                '(?: euros?| dollars?| pounds?)? in total)(?: due to|, driven (?:largely |mainly )?by) (?:consultant|consulting) (?:costs|fees|expenses)(?=[,.]|$)',
+              'iu',
+            ),
+            '$1',
+          );
+        if (explicitEuros(source, amount)) {
+          const bare = amountPattern(amount, false);
+          topic.text = topic.text.replace(
+            new RegExp('(?<![$€£])(?<![$€£] )(' + bare + ')(?= in total\\b)', 'iu'),
+            '$1 euros',
+          );
+        }
+      }
+    }
     if (/izmaksāšot|(?:will|would|is expected to) cost/iu.test(source)) {
       for (const topic of value.topics) {
         if (!topic.evidence.includes(id)) continue;
+        if (prepared.totals.length === 1 && /konsultant|consultant/iu.test(source)) {
+          topic.text = topic.text.replace(
+            new RegExp(
+              '\\b(critici[sz]ed (?:past |previous )?consultant (?:expenses|costs|fees)) totall?ing (' +
+                amountPattern(amount) +
+                '(?: euros?| dollars?| pounds?)?)(?: for the (?:whole|entire) (?:process|project))?(?=[.,;]|$)',
+              'iu',
+            ),
+            '$1. The entire project was estimated to cost $2',
+          );
+        }
         const total = new RegExp(
           '((?:project|process) (?:costs?|total)) reached (?=' + amountPattern(amount) + ')',
           'iu',
@@ -570,7 +734,7 @@ export function checkDecisions(
         const reported = new RegExp(
           '\\b(cost) (' +
             amountPattern(amount) +
-            ')(?= (?:euros? |dollars? |pounds? )?(?:for the (?:entire|whole) (?:process|project)|total|overall)\\b)',
+            ')(?= (?:euros? |dollars? |pounds? )?(?:for the (?:entire|whole) (?:process|project)|(?:in )?total|overall)\\b)',
           'iu',
         );
         const cost = reported.exec(topic.text);

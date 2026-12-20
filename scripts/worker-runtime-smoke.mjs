@@ -78,7 +78,7 @@ const worker = new Miniflare(
       if (url.hostname === 'generativelanguage.googleapis.com') {
         const params = await request.json();
         assert.equal(params.model, 'gemini-3.5-flash-lite');
-        assert.equal(params.generation_config.thinking_level, 'medium');
+        assert.equal(params.generation_config.thinking_level, 'low');
         assert.match(params.input, /SOURCE TRANSCRIPT LANGUAGE:\nlv/);
         assert.match(params.input, /Pilsētas bibliotēkā atklāja ūdens noplūdi/);
         modelCalls += 1;
@@ -120,6 +120,8 @@ try {
   assert.equal(owner.access, 'owner');
   assert.equal(owner.captionCredits.supadata, 93);
   assert.equal(free.captionCredits, undefined);
+  assert.equal(free.monthlyCredits, undefined);
+  assert.equal(owner.monthlyCredits, undefined);
   assertCounter(owner.dailyGeneration, { used: 0, limit: 100, remaining: 100 });
 
   const pageResponse = await dispatch('/');
@@ -147,8 +149,40 @@ try {
   }
   await poll(async () => modelCalls === 1);
   const running = await dispatch(jobPath, { headers: jobHeaders });
-  assert.deepEqual(await running.json(), { status: 'running', stage: 'writing' });
+  assert.deepEqual(await running.json(), {
+    status: 'running',
+    stage: 'writing',
+    waitForChange: true,
+  });
+  // Separate tabs use different capability IDs. They must share the work.
+  const second = { 'x-summary-job': crypto.randomUUID() };
+  assert.equal(
+    (await dispatch(jobPath, { ...post, headers: { ...post.headers, ...second } })).status,
+    202,
+  );
+  await poll(
+    async () => (await (await dispatch(jobPath, { headers: second })).json()).stage === 'writing',
+  );
+  const progress = await dispatch(jobPath + '?after=captions', { headers: jobHeaders });
+  assert.equal((await progress.json()).stage, 'writing');
+  let returned = false;
+  const waiting = dispatch(jobPath + '?after=writing', { headers: jobHeaders }).then((response) => {
+    returned = true;
+    return response;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(returned, false, 'A waiting read must stay open while the draft is pending');
+  const releasedAt = Date.now();
   releaseModel();
+  const immediate = await waiting;
+  assert.equal(immediate.status, 200);
+  assert.equal((await immediate.json()).status, 'done');
+  const deliveryMs = Date.now() - releasedAt;
+  console.log('Time from local model release to client response (ms)', deliveryMs);
+  assert.ok(
+    deliveryMs < 2300,
+    'The waiting client must wake before its three-second timer expires',
+  );
   let completed;
   await poll(async () => {
     const status = await dispatch(jobPath, {
@@ -159,6 +193,7 @@ try {
     return status.status === 200;
   });
   assert.equal(completed.status, 'done');
+  assert.deepEqual(await (await dispatch(jobPath, { headers: second })).json(), completed);
   assert.equal(completed.result.language, 'lv');
   assert.equal(completed.result.videoId, 'Gb9H4eozG7M');
   assert.deepEqual(completed.result.startSeconds, [0, 0, 0]);
@@ -187,6 +222,54 @@ try {
     return true;
   });
   const quotas = await worker.getDurableObjectNamespace('GENERATION_QUOTA');
+  for (const [first, next] of [
+    ['copy', 'summary'],
+    ['summary', 'copy'],
+  ]) {
+    const target = quotas.getByName('video-pair-' + first);
+    const rpc = async (cmd) => {
+      const response = await target.fetch(
+        new Request('https://generation-quota.internal/', {
+          method: 'POST',
+          body: JSON.stringify(cmd),
+        }),
+      );
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const take = (action, reservationId = crypto.randomUUID(), key = 'b', limits = {}) =>
+      rpc({
+        action: 'consume-free',
+        day: '2026-12-20',
+        month: '2026-12',
+        dailyResetsAt: '2026-12-21T00:00:00.000Z',
+        monthlyResetsAt: '2027-01-01T00:00:00.000Z',
+        userKey: 'a'.repeat(64),
+        globalLimit: 10,
+        userLimit: 1,
+        dailyLimit: 12,
+        reservationId,
+        pair: { key: key.repeat(64), action },
+        ...limits,
+      });
+    const reservationId = crypto.randomUUID();
+    assert.equal((await take(first, reservationId)).allowed, true);
+    assert.equal((await take(next)).allowed, false);
+    await rpc({ action: 'complete-free', reservationId });
+    assert.equal((await take(first)).allowed, false);
+    assert.equal((await take(next, undefined, 'c')).allowed, false);
+    assert.equal((await take(next, undefined, 'b', { dailyLimit: 1 })).blockedBy, 'daily');
+    assert.equal((await take(next, undefined, 'b', { globalLimit: 1 })).blockedBy, 'global');
+    const pairId = crypto.randomUUID();
+    const pair = await take(next, pairId);
+    assert.equal(pair.allowed, true);
+    assert.equal(pair.status.free.user.used, 1);
+    assert.equal(pair.status.free.shared.used, 2);
+    assert.equal((await take(next, pairId)).status.daily.used, 2);
+    assert.equal((await take(next)).allowed, false);
+    await rpc({ action: 'refund-free', reservationId: pairId });
+    assert.equal((await take(next)).allowed, true);
+  }
   const repeatedRefund = await quotas.getByName('generation-quota').fetch(
     new Request('https://generation-quota.internal/refund-free', {
       method: 'POST',
@@ -213,6 +296,9 @@ try {
       (await (await dispatch('/api/status', { headers: ownerHeaders })).json()).captionCredits
         .fetchtranscript === 0,
   );
+
+  const ownerUsage = await (await dispatch('/api/status', { headers: ownerHeaders })).json();
+  assert.deepEqual(ownerUsage.monthlyCredits, { used: 107, limit: 200 });
 
   const exhaustedHeaders = { ...jobHeaders, 'x-summary-job': crypto.randomUUID() };
   const exhaustedStart = await dispatch(jobPath, {

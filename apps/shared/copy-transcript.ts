@@ -7,6 +7,8 @@ export function bindCopyTranscript(
   password: HTMLInputElement,
   onCopying: (active: boolean) => void,
   openSettings: () => void,
+  currentPassword: () => string,
+  invalidLink: () => void,
 ): () => void {
   const button = document.querySelector<HTMLButtonElement>('#copy-transcript')!;
   const status = document.querySelector<HTMLElement>('#transcript-status')!;
@@ -17,8 +19,7 @@ export function bindCopyTranscript(
   button.addEventListener('click', async () => {
     const id = videoIdFrom(url.value);
     if (!id) {
-      status.textContent = 'Enter a valid YouTube link.';
-      url.focus();
+      invalidLink();
       return;
     }
     button.disabled = true;
@@ -31,7 +32,7 @@ export function bindCopyTranscript(
       cached && cached.id === id && cached.until > Date.now()
         ? Promise.resolve(cached.text)
         : fetchRawTranscript(apiBase, id, {
-            password: password.value.trim(),
+            password: currentPassword(),
             signal: request.signal,
           })
     ).then((text) => {

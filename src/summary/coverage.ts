@@ -153,7 +153,7 @@ export function assembleCoverage(
   blocks: string[],
   fragments?: ReadonlyMap<number, SourceFragment>,
   includeOffsets = false,
-): SummaryCandidate & { pointOffsets?: number[] } {
+): SummaryCandidate & { pointOffsets?: number[]; stories?: { label: string; body: string }[] } {
   const parsed = coverageResponseSchema.safeParse(raw);
   if (!parsed.success)
     fail(
@@ -285,7 +285,16 @@ export function assembleCoverage(
       );
     // An observation explicitly leading to unconfirmed speculation already
     // expresses uncertainty; a mistaken model kind must not require fake prose.
-    const explicitUncertainty = /\b(?:speculation|unconfirmed|unverified)\b/iu.test(topic.text);
+    const explicitUncertainty =
+      /\b(?:speculation|unconfirmed|unverified)\b/iu.test(topic.text) ||
+      (value.content_type === 'lesson' &&
+        /\b(?:theoretically|might|could)\b/iu.test(topic.text) &&
+        value.qualifications.some(
+          (q) =>
+            q.topic_id === topic.id &&
+            /\b(?:hypothesis|unproven|remains uncertain)\b/iu.test(q.text),
+        ) &&
+        topic.evidence.some((ref) => /\b(?:maybe|might|hypothesis|our hope)\b/iu.test(ref.quote)));
     // A proposed ownership structure may be reported without inventing
     // the identity of an unlabeled speaker. Keep this exception tied to
     // the cited merger discussion and limited to tentative descriptions.
@@ -313,8 +322,12 @@ export function assembleCoverage(
         );
   }
   if (attributionIssues.length)
-    fail(
+    throw new SummaryValidationError(
       `Topics ${attributionIssues.join(', ')} require explicit source attribution at their beginning, e.g. a named speaker alleges/denies/argues or cited research suggests. Correct ALL listed topics in this pass. Do not add generic reporting prefixes to ordinary events.`,
+      undefined,
+      undefined,
+      undefined,
+      { attribution: attributionIssues },
     );
   const expected = layoutParagraphCount(value, countWords(source));
   const assignments = value.groups.flatMap((group) => group.topic_ids);
@@ -354,6 +367,16 @@ export function assembleCoverage(
   return {
     verdict: value.verdict,
     reason: value.reason,
+    ...(value.content_type === 'news_roundup' && coverageGroups.size > groups.length
+      ? {
+          stories: groups.flatMap((group) =>
+            group.topic_ids.map((id) => ({
+              label: coverageGroups.get(topics.get(id)!.coverage_group_id)!.subject,
+              body: topics.get(id)!.text,
+            })),
+          ),
+        }
+      : {}),
     points: groups.map((group) => ({
       label: group.label,
       body: group.topic_ids.map((id) => topics.get(id)!.text).join(' '),
@@ -367,6 +390,16 @@ export function assembleCoverage(
 }
 
 export function appendQualification(text: string, qualification: string): string {
+  // Keep the more specific account of the legal restriction once.
+  const restriction =
+    /^The (prime minister|president|mayor) stated that the law (?:strictly )?prohibits government intervention in the board matters of a commercial company\.$/iu.exec(
+      qualification,
+    );
+  if (restriction && text.toLowerCase().startsWith(restriction[1]!.toLowerCase() + ' '))
+    text = text.replace(
+      /, stating that the law forbids government interference in (?:commercial company )?board matters\.$/iu,
+      '.',
+    );
   // Keep the precise denial of ordering a dismissal. A broader paraphrase
   // about involvement, citing the same legal basis, adds no new evidence.
   const denial =
@@ -674,7 +707,7 @@ export function paragraphCount(
 function hasLeadingAttribution(text: string): boolean {
   // Check attribution actually displayed in prose, not a second declaration that can disagree.
   const match =
-    /^((?:(?:the|an?|this|these|those)\s+)?(?:[\p{L}\p{N}][\p{L}\p{N}'’.,&-]*\s+){1,10}?)(?:tells?|told|reveals?|revealed|informs?|informed|assures?|assured|asserts?|asserted|defines?|defined|emphasi[sz]es?|emphasi[sz]ed|advises?|advised|instructs?|instructed|guides?|guided|introduces?|introduced|teaches|teach|taught|hypothesi[sz]es?|hypothesi[sz]ed|theori[sz]es?|theori[sz]ed|alleges|alleged|claims|claimed|denies|denied|argues|argued|reports|reported|says|said|warns|warned|explains|explained|outlines|outlined|outline|cites|cited|cite|suggests|suggested|states|stated|cautions|cautioned|recommends|recommended|notes|noted|describes|described|proposes|proposed|compares|compared|finds|found|shows|showed|show|suggest|report|argue|accuses|accused|announced|posted|wrote|requested|asked|countered|disputed|criticized|mock(?:ed|s)(?=\s+[^.!?]{1,60}\s+(?:as|calling)\s)|dismissed|responded|insisted|details|detailed|debates|debated|announces|points out|pointed out|point out|note|claim|describe|explain|recommend|warn|demonstrate|demonstrates|demonstrated|identify|identified|review|reviews|reviewed|indicate|indicates|indicated|conclude|concludes|concluded|documents|documented|developed|created|proved|studied|speculates|speculated|attributes|attributed|interprets|interpreted|believes|believed|faced (?:medical |public |widespread |sharp )?(?:criticism|backlash) for (?:claiming|saying|arguing|suggesting))(?=\s)/iu.exec(
+    /^((?:(?:the|an?|this|these|those)\s+)?(?:[\p{L}\p{N}][\p{L}\p{N}'’.,&-]*\s+){1,10}?)(?:tells?|told|reveals?|revealed|informs?|informed|assures?|assured|asserts?|asserted|defines?|defined|emphasi[sz]es?|emphasi[sz]ed|advises?|advised|instructs?|instructed|guides?|guided|introduces?|introduced|teaches|teach|taught|hypothesi[sz]es?|hypothesi[sz]ed|theori[sz]es?|theori[sz]ed|alleges|alleged|claims|claimed|denies|denied|argues|argued|reports|reported|says|said|warns|warned|explains|explained|outlines|outlined|outline|cites|cited|cite|suggests|suggested|states|stated|cautions|cautioned|recommends|recommended|notes|noted|describes|described|proposes|proposed|compares|compared|finds|found|shows|showed|show|suggest|report|argue|accuses|accused|announced|posted|wrote|requested|asked|countered|disputed|criticized|expressed (?:concern|dissatisfaction|opposition)|maintain(?:ed|s)?|defended(?=\s+[^.!?]{1,60},?\s+(?:saying|arguing|claiming)\s)|mock(?:ed|s)(?=\s+[^.!?]{1,60}\s+(?:as|calling)\s)|dismissed|responded|insist(?:s|ed)?|urge(?:s|d)?|encourage(?:s|d)?|recall(?:s|ed)?|stress(?:es|ed)?|acknowledge(?:s|d)?|clarif(?:y|ies|ied)|predict(?:s|ed)?|confirm(?:s|ed)?|details|detailed|debates|debated|announces|points out|pointed out|point out|note|claim|describe|explain|recommend|warn|demonstrate|demonstrates|demonstrated|identify|identified|review|reviews|reviewed|indicate|indicates|indicated|conclude|concludes|concluded|documents|documented|developed|created|proved|studied|speculates|speculated|attributes|attributed|interprets|interpreted|believes|believed|faced (?:widespread |online |public |severe |heavy |significant )*(?:backlash|criticism) (?:after|over|for|from)|faced (?:medical |public |widespread |sharp )?(?:criticism|backlash) for (?:claiming|saying|arguing|suggesting))(?=\s)/iu.exec(
       text.trim(),
     );
   return Boolean(

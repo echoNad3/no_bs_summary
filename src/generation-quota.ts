@@ -34,6 +34,7 @@ export interface GenerationQuotaDecision {
 }
 
 export interface GenerationQuotaRequest {
+  pair?: { key: string; action: 'copy' | 'summary' };
   day: string;
   month: string;
   userKey: string;
@@ -52,6 +53,7 @@ export interface GenerationQuotaClient {
     reservationId?: string,
   ): Promise<GenerationQuotaDecision>;
   refundFree?(reservationId: string): Promise<void>;
+  completeFree?(reservationId: string): Promise<void>;
 }
 
 export interface GenerationQuotaNamespaceLike {
@@ -65,7 +67,10 @@ interface GenerationQuotaRpcRequest extends GenerationQuotaRequest {
   reservationId?: string;
 }
 
-type QuotaCommand = GenerationQuotaRpcRequest | { action: 'refund-free'; reservationId: string };
+type QuotaCommand =
+  | GenerationQuotaRpcRequest
+  | { action: 'complete-free'; reservationId: string }
+  | { action: 'refund-free'; reservationId: string };
 
 interface UsageRow {
   used: number;
@@ -92,6 +97,9 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
     this.ctx.storage.sql.exec(
       'CREATE TABLE IF NOT EXISTS free_reservations (id TEXT PRIMARY KEY, month TEXT NOT NULL, user_key TEXT NOT NULL, refunded INTEGER NOT NULL DEFAULT 0)',
     );
+    this.ctx.storage.sql.exec(
+      'CREATE TABLE IF NOT EXISTS free_pairs (first_id TEXT PRIMARY KEY, video_key TEXT NOT NULL, operation TEXT NOT NULL, expires INTEGER NOT NULL, ready INTEGER NOT NULL DEFAULT 0, second_id TEXT UNIQUE)',
+    );
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -102,6 +110,20 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
       input = await request.json();
     } catch {
       return quotaJson(400, { error: 'Invalid JSON.' });
+    }
+    if (
+      input &&
+      typeof input === 'object' &&
+      'action' in input &&
+      input.action === 'complete-free' &&
+      'reservationId' in input &&
+      isReservationId(input.reservationId)
+    ) {
+      this.ctx.storage.sql.exec(
+        'UPDATE free_pairs SET ready=1 WHERE first_id=?',
+        input.reservationId,
+      );
+      return quotaJson(200, {});
     }
     if (isRefundCommand(input)) {
       this.ctx.storage.transactionSync(() => this.refundFree(input.reservationId));
@@ -127,7 +149,36 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
       ) {
         return { allowed: true, status: current } satisfies GenerationQuotaDecision;
       }
-      const blockedBy = blockedReason(current, access);
+      // Only a successful, opposite action can share a video allowance.
+      // Shared and daily protections still apply to every uncached operation.
+      const sql = this.ctx.storage.sql;
+      const pair = access === 'free' && input.reservationId ? input.pair : undefined;
+      const now = Date.now();
+      if (
+        pair &&
+        sql.exec('SELECT 1 FROM free_pairs WHERE second_id=?', input.reservationId!).toArray()
+          .length
+      )
+        return { allowed: true, status: current };
+      const first = pair
+        ? sql
+            .exec<{ first_id: string }>(
+              'SELECT first_id FROM free_pairs JOIN free_reservations ON id=first_id WHERE user_key=? AND month=? AND video_key=? AND operation<>? AND ready=1 AND expires>? AND refunded=0 AND second_id IS NULL ORDER BY expires DESC LIMIT 1',
+              input.userKey,
+              input.month,
+              pair.key,
+              pair.action,
+              now,
+            )
+            .toArray()[0]
+        : undefined;
+      const blockedBy = first
+        ? current.free.shared.remaining <= 0
+          ? 'global'
+          : current.daily.remaining <= 0
+            ? 'daily'
+            : undefined
+        : blockedReason(current, access);
       if (blockedBy) {
         return {
           allowed: false,
@@ -141,7 +192,21 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
         input.day,
       );
       if (access === 'free') {
-        if (input.reservationId)
+        if (first)
+          sql.exec(
+            'UPDATE free_pairs SET second_id=? WHERE first_id=?',
+            input.reservationId!,
+            first.first_id,
+          );
+        else if (pair)
+          sql.exec(
+            'INSERT INTO free_pairs (first_id,video_key,operation,expires) VALUES (?,?,?,?)',
+            input.reservationId!,
+            pair.key,
+            pair.action,
+            now + 600000,
+          );
+        if (input.reservationId && !first)
           this.ctx.storage.sql.exec(
             'INSERT INTO free_reservations (id, month, user_key) VALUES (?, ?, ?)',
             input.reservationId,
@@ -152,11 +217,12 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
           'INSERT INTO global_usage (month, used) VALUES (?, 1) ON CONFLICT(month) DO UPDATE SET used = used + 1',
           input.month,
         );
-        this.ctx.storage.sql.exec(
-          'INSERT INTO user_usage (month, user_key, used) VALUES (?, ?, 1) ON CONFLICT(month, user_key) DO UPDATE SET used = used + 1',
-          input.month,
-          input.userKey,
-        );
+        if (!first)
+          this.ctx.storage.sql.exec(
+            'INSERT INTO user_usage (month, user_key, used) VALUES (?, ?, 1) ON CONFLICT(month, user_key) DO UPDATE SET used = used + 1',
+            input.month,
+            input.userKey,
+          );
       }
       return {
         allowed: true,
@@ -168,6 +234,9 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
   }
 
   private refundFree(id: string): void {
+    // A failed paired operation spent no user slot. Allow it to be retried.
+    this.ctx.storage.sql.exec('UPDATE free_pairs SET second_id=NULL WHERE second_id=?', id);
+    this.ctx.storage.sql.exec('DELETE FROM free_pairs WHERE first_id=?', id);
     const reservation = this.ctx.storage.sql
       .exec<{ month: string; user_key: string }>(
         'UPDATE free_reservations SET refunded = 1 WHERE id = ? AND refunded = 0 RETURNING month, user_key',
@@ -184,6 +253,7 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
   }
 
   private deleteExpiredPeriods(currentDay: string, currentMonth: string): void {
+    this.ctx.storage.sql.exec('DELETE FROM free_pairs WHERE expires <= ?', Date.now());
     // A delayed old request must never erase newer counters.
     this.ctx.storage.sql.exec('DELETE FROM daily_usage WHERE day < ?', currentDay);
     this.ctx.storage.sql.exec('DELETE FROM user_usage WHERE month < ?', currentMonth);
@@ -239,6 +309,10 @@ export class DurableGenerationQuotaClient implements GenerationQuotaClient {
       throw new Error('The quota service returned an invalid decision.');
     }
     return result;
+  }
+
+  async completeFree(reservationId: string) {
+    await this.call({ action: 'complete-free', reservationId });
   }
 
   async refundFree(reservationId: string): Promise<void> {
@@ -388,6 +462,11 @@ function isGenerationQuotaRpcRequest(value: unknown): value is GenerationQuotaRp
       input.action === 'consume-owner' ||
       input.action === 'consume-free') &&
     (input.reservationId === undefined || isReservationId(input.reservationId)) &&
+    (input.pair === undefined ||
+      (!!input.pair &&
+        (input.pair.action === 'summary' || input.pair.action === 'copy') &&
+        typeof input.pair.key === 'string' &&
+        /^[a-f0-9]{64}$/u.test(input.pair.key))) &&
     isUtcDay(input.day) &&
     isUtcMonth(input.month) &&
     typeof input.userKey === 'string' &&

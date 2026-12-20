@@ -64,6 +64,53 @@ function cards() {
 }
 
 describe('source-backed fact cards', () => {
+  it('keeps an explicit correction to a preliminary diagnosis with the initial account', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'The speaker recalls doctors initially describing the cancer as incurable.';
+    const text =
+      'The doctors called it incurable. A later test showed it was curable with surgery. I had the surgery and thankfully I’m fine now.';
+    const result = assembleFactCards(draft, [text]);
+    expect(result.points[0]?.body).toContain('after surgery');
+    const noOutcome = assembleFactCards(draft, ['The doctors called it incurable.']);
+    expect(noOutcome.points[0]?.body).not.toContain('after surgery');
+  });
+
+  it('requires translation when a report repeats long passages in the original language', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'Los trabajadores de la empresa se reunieron para hablar sobre las nuevas medidas.';
+    draft.topics[1]!.text =
+      'El equipo de ventas tiene previsto publicar sus resultados antes del final del trimestre.';
+    const blocks = sourceBlocks(draft.topics.map((t) => t.text).join(' '));
+    const prepared = prepareFactSource(blocks, 'es');
+    expect(() => assembleFactCards(draft, blocks, prepared)).toThrow('Translate every fact');
+    draft.topics[1]!.text = 'The sales team expects to release results before quarter end.';
+    expect(() => assembleFactCards(draft, blocks, prepared)).not.toThrow();
+  });
+
+  it('accepts a distant financial reply only for the same company in both citations', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    draft.topics[0]!.text = 'ABC management reported growth.';
+    const blocks = sourceBlocks(
+      'ABC management reported growth. A consultant attended. ' +
+        'filler '.repeat(156) +
+        'ABC owners criticized financial results. ABC said it exceeded its targets.',
+    );
+    const prepared = prepareFactSource(blocks);
+    const evidence = prepared.fragments.find((f) => f.text.includes('financial results'))!.id;
+    expect(evidence).toBeGreaterThan(3);
+    draft.qualifications = [
+      { topic_id: 1, evidence, text: 'ABC management says it exceeded owner targets.' },
+    ];
+    expect(() => assembleFactCards(draft, blocks, prepared)).not.toThrow();
+    draft.qualifications[0]!.text = 'XYZ management says it exceeded owner targets.';
+    expect(() => assembleFactCards(draft, blocks, prepared)).toThrow('outside its story');
+  });
+
   it('rejects a quoted evidence caveat that loses which claim it applies to', () => {
     const data = cards();
     data.qualifications[0]!.text = 'There is zero neuroscience evidence for that whatsoever.';
@@ -77,6 +124,26 @@ describe('source-backed fact cards', () => {
     expect(assembleFactCards(data, blocks).points[1]?.body).toContain(data.qualifications[0]!.text);
   });
 
+  it('recovers a denial at a caption boundary only with a unique source for the name', () => {
+    const draft = cards();
+    draft.topics[1]!.text =
+      'A report described a payment dispute involving Robin Jones and a supplier.';
+    draft.qualifications = [
+      { topic_id: 2, evidence: 1, text: 'With announcing yesterday that he plans legal action.' },
+    ];
+    const closing =
+      'Jones owed a balance, a claim that he strongly denied. With announcing yesterday that he plans legal action.';
+    const clear = sourceBlocks('They interviewed a donor called Robin Jones. ' + closing);
+    expect(assembleFactCards(draft, clear).points[1]?.body).toContain(
+      'Robin Jones denied the claim about the balance.',
+    );
+    for (const text of [
+      closing,
+      'Two donors were Robin Jones and Andrew Jones. ' + closing,
+      'Robin Jones was interviewed. With announcing plans.',
+    ])
+      expect(() => assembleFactCards(draft, sourceBlocks(text))).toThrow(/clipped caption/);
+  });
   it('keeps an authenticity dispute separate from a nearby denial of other allegations', () => {
     const draft = cards();
     draft.qualifications[0]!.text = 'Alex denied the payment allegation.';
@@ -131,6 +198,23 @@ describe('source-backed fact cards', () => {
     draft.topics[0]!.text = 'Researchers predict better harvests.';
     draft.excluded = [{ start: 2, end: 2 }];
     expect(() => assembleFactCards(draft, blocks)).toThrow('outside its story');
+  });
+  it('requires both explicit uncertainty in the lesson and a matching qualification', () => {
+    const draft = cards();
+    draft.content_type = 'lesson';
+    draft.coverage_groups[0]!.kind = 'theme';
+    draft.topics[0]!.kind = 'attributed';
+    draft.topics[0]!.text = 'The network theoretically detects edges.';
+    draft.qualifications = [
+      { topic_id: 1, evidence: 1, text: 'This remains an unproven hypothesis.' },
+    ];
+    const blocks = sourceBlocks('Maybe this network detects edges.');
+    expect(() => assembleFactCards(draft, blocks)).not.toThrow();
+    expect(() => assembleFactCards(draft, sourceBlocks('The network detects edges.'))).toThrow(
+      /attribution/,
+    );
+    draft.qualifications = [];
+    expect(() => assembleFactCards(draft, blocks)).toThrow(/attribution/);
   });
   it('allows a lesson to explain a hypothesis before qualifying it, only for the same subject', () => {
     const draft = cards();
@@ -232,20 +316,23 @@ describe('source-backed fact cards', () => {
     expect(mixed?.label).toContain(', ');
   });
 
-  it('retains an explicit speculation caveat without copying a first-person aside', () => {
-    const draft = cards();
-    draft.qualifications[0]!.text = 'Technically speculation, but I feel like it must be true.';
-    const summary = assembleFactCards(
-      draft,
-      sourceBlocks(
-        'The narrator said this is technically speculation, but I feel like it must be true.',
-      ),
-    );
-    expect(summary.points[1]!.body).toContain(
-      'The host says this identification remains speculation.',
-    );
-    expect(summary.points[1]!.body).not.toContain('I feel');
-  });
+  it.each(['Technically', 'Again, technically'])(
+    'retains an explicit caveat without copying a first-person aside starting with %s',
+    (opening) => {
+      const draft = cards();
+      draft.qualifications[0]!.text = opening + ' speculation, but I feel like it must be true.';
+      const summary = assembleFactCards(
+        draft,
+        sourceBlocks(
+          'The narrator said this is technically speculation, but I feel like it must be true.',
+        ),
+      );
+      expect(summary.points[1]!.body).toContain(
+        'The host says this identification remains speculation.',
+      );
+      expect(summary.points[1]!.body).not.toContain('I feel');
+    },
+  );
   it('keeps all phases of a single story when the model gives them separate groups', () => {
     const draft = cards();
     draft.coverage_groups.push({ id: 2, subject: 'Public reaction', kind: 'story' });
@@ -352,6 +439,63 @@ describe('source-backed fact cards', () => {
     expect(bodies).not.toContain('mental health crisis');
   });
 
+  it('keeps an evidence limitation when a roundup repeats only the allegation', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    const text = [
+      'A council member spoke about a paid organizer.',
+      'The organizer attended a local meeting.',
+      'There is no evidence that the organizer was paid.',
+      'In other news, the airport opened.',
+      'Finally today, schools reopened.',
+    ]
+      .map((sentence) => sentence + ' ' + 'update '.repeat(40 - sentence.split(' ').length))
+      .join('');
+    draft.topics[0]!.text = 'A council member questioned an organizer.';
+    draft.qualifications = [
+      { topic_id: 1, evidence: 1, text: 'The council member said the organizer was paid.' },
+    ];
+    draft.topics[1]!.evidence = [4];
+    draft.topics[2]!.evidence = [5];
+    const result = assembleFactCards(draft, sourceBlocks(text));
+    expect(result.points[0]?.body).toContain('no evidence that the organizer was paid.');
+    expect(result.points[1]?.body).not.toContain('organizer');
+  });
+
+  it('keeps the end of a range and the later outcome intact', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'The work was expected to take three to six months before a review changed the estimate.';
+    const blocks = sourceBlocks(
+      'It was expected to take three to six months. A later review changed the estimate.',
+    );
+    expect(assembleFactCards(draft, blocks).points[0]!.body).toBe(draft.topics[0]!.text);
+  });
+
+  it('recognizes a fee that was already described as undisclosed', () => {
+    const prepared = prepareFactSource(
+      sourceBlocks(
+        'The whole project cost €6 million. A consultant will be hired at an undisclosed fee. A review is due within three months.',
+      ),
+    );
+    expect(
+      decisionGaps(prepared, 'A new consultant will be hired.').some((x) =>
+        x.includes('consultant decision'),
+      ),
+    ).toBe(true);
+    for (const wording of [
+      'without a disclosed fee',
+      'without disclosed fees',
+      'without disclosing the cost',
+    ])
+      expect(
+        decisionGaps(prepared, 'A new consultant will be hired ' + wording + '.').some((x) =>
+          x.includes('consultant decision'),
+        ),
+      ).toBe(false);
+  });
+
   it('preserves the event while discarding a false relative date', () => {
     const blocks = sourceBlocks(
       'A podcast aired two months ago. The report came out three weeks after the event.',
@@ -388,6 +532,27 @@ describe('source-backed fact cards', () => {
     );
   });
 
+  it('keeps a nearby denial of a named accuser without assigning an unlabelled reply to anyone', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    const intro = 'On Instagram, Blair made allegations against Alex. ' + 'context '.repeat(27);
+    const blocks = sourceBlocks(
+      intro + 'One speaker replied, >> "Everything Blair said is a [ __ ] lie."',
+    );
+    const reply = 'A reply in the clip calls Blair’s claims false.';
+    expect(assembleFactCards(draft, blocks).points[1]?.body).toContain(reply);
+    draft.qualifications = [{ topic_id: 2, evidence: 1, text: 'Alex denied the allegations.' }];
+    expect(assembleFactCards(draft, blocks).points[1]?.body).not.toContain(reply);
+    draft.qualifications = [];
+    for (const text of [
+      'A guest replied: Everything Chris said was false.',
+      'Is everything Blair said a lie?',
+      'A guest replied: Everything Blair said is true.',
+    ])
+      expect(assembleFactCards(draft, sourceBlocks(intro + text)).points[1]?.body).not.toContain(
+        'A reply',
+      );
+  });
   it('keeps the reported amount and lack of proof while dropping an unsupported crowd reaction', () => {
     const data = cards();
     const blocks = sourceBlocks(
@@ -720,6 +885,34 @@ describe('cross-video regression cases', () => {
     );
   });
 
+  it('corrects a loose output range only when the source explicitly assigns ten digit classes', () => {
+    const draft = cards();
+    draft.content_type = 'lesson';
+    draft.qualifications = [];
+    const wording = 'Neural networks output a single number between 0 and 10.';
+    draft.topics[0]!.text = wording;
+    expect(
+      assembleFactCards(
+        draft,
+        sourceBlocks('The output layer has ten neurons, each representing one of the digits.'),
+      ).points[0]?.body,
+    ).toBe('Neural networks output one of ten digits.');
+    expect(
+      assembleFactCards(draft, sourceBlocks('A continuous rating from 0 to 10.')).points[0]?.body,
+    ).toBe(wording);
+  });
+
+  it('keeps follow-ups as review cues without forcing a duplicate story near the opening', () => {
+    const source = prepareFactSource(
+      sourceBlocks("We've got to talk about another case. The judge later ruled on this case."),
+    );
+    expect(source.followUps).toEqual([1]);
+    expect(source.transitions).toEqual([]);
+    expect(prepareFactSource(sourceBlocks('In other news, the vote passed.')).transitions).toEqual([
+      1,
+    ]);
+  });
+
   it('separates dialogue repetitions from speeds in both the verdict and summary', () => {
     const draft = cards();
     draft.qualifications = [];
@@ -735,6 +928,22 @@ describe('cross-video regression cases', () => {
     expect(assembleFactCards(draft, sourceBlocks(speeds)).points[0]?.body).toContain(
       'at three speeds',
     );
+  });
+
+  it('describes the speaking role only when the practice instructions also give the two speeds', () => {
+    const draft = cards();
+    draft.content_type = 'lesson';
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'Learners listen to a dialogue three times at varying speeds.';
+    const base =
+      'Wir hören das Gespräch dreimal. Wenn wir es ein drittes Mal hören, übernimmst du meine Rolle.';
+    expect(assembleFactCards(draft, sourceBlocks(base)).points[0]?.body).toBe(
+      draft.topics[0]!.text,
+    );
+    expect(
+      assembleFactCards(draft, sourceBlocks(base + ' Erst langsamer, dann schneller.')).points[0]
+        ?.body,
+    ).toContain("then take one speaker's role");
   });
 
   it('does not repeat a denied dismissal or a project-total explanation with no new facts', () => {
@@ -988,6 +1197,47 @@ describe('business reporting', () => {
       prepareFactSource(sourceBlocks(first + ' Officials explained the proposal.')).meeting,
     ).toBeUndefined();
   });
+  it('keeps the meeting outcome without repeating an identical turnout', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text = 'About 350 residents gathered to question the mayor.';
+    draft.topics[1]!.text =
+      'Approximately 350 residents met the mayor, but the meeting ended without clear answers.';
+    const blocks = sourceBlocks(
+      'About 350 residents met with the mayor. Their questions went unanswered.',
+    );
+    expect(assembleFactCards(draft, blocks).points[1]?.body).toBe(
+      'The meeting ended without clear answers.',
+    );
+    draft.topics[0]!.text = 'About 350 residents protested at a park.';
+    expect(assembleFactCards(draft, blocks).points[1]?.body).toBe(draft.topics[1]!.text);
+  });
+
+  it('keeps criticism of the announcement with the owners only when supported', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'The company said it exceeded targets and received criticism over layoff announcements.';
+    const blocks = sourceBlocks('The owners were criticized for how they announced the layoffs.');
+    expect(assembleFactCards(draft, blocks).points[0]?.body).toBe(
+      'The company said it exceeded targets. The owners faced criticism over layoff announcements.',
+    );
+    expect(
+      assembleFactCards(draft, sourceBlocks('Managers announced the layoffs.')).points[0]?.body,
+    ).toBe(draft.topics[0]!.text);
+  });
+
+  it('keeps the specific legal reason once and preserves the denial', () => {
+    const base =
+      'Prime Minister Smith denied ordering the dismissals, stating that the law forbids government interference in board matters.';
+    const caveat =
+      'The Prime Minister stated that the law prohibits government intervention in the board matters of a commercial company.';
+    expect(appendQualification(base, caveat)).toBe(
+      'Prime Minister Smith denied ordering the dismissals. ' + caveat,
+    );
+    expect(appendQualification(base, caveat.replace('Prime Minister', 'Mayor'))).toContain(base);
+  });
+
   it('distinguishes criticism for a quoted claim from an unattributed assertion', () => {
     const draft = cards();
     draft.qualifications = [];
@@ -1159,6 +1409,11 @@ describe('business reporting', () => {
     expect(assembleFactCards(draft, split).points[0]?.body).toBe(
       'One proposal would merge both firms, with either the state or the other party in control.',
     );
+    draft.topics[0]!.text =
+      'An unidentified investor stated that Alpha and Beta should merge and that either the state or the investor must gain control.';
+    expect(assembleFactCards(draft, split).points[0]?.body).toBe(
+      'One proposal would merge Alpha and Beta, with either the state or the other party in control.',
+    );
     draft.topics[0]!.text = 'Investors will gain majority control.';
     expect(() => assembleFactCards(draft, split)).toThrow(/controlling investor/);
   });
@@ -1243,6 +1498,24 @@ describe('business reporting', () => {
       assembleFactCards(draft, sourceBlocks('The whole project cost €3.1 million.')).points[0]
         ?.body,
     ).toBe(draft.topics[0]!.text);
+  });
+  it('does not assume criticized fees account for most of a project total', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'The previous process is expected to cost 3.1 million euros in total, driven largely by consultant expenses.';
+    expect(assembleFactCards(draft, sourceBlocks(report)).points[0]?.body).toBe(
+      'The previous process is expected to cost 3.1 million euros in total.',
+    );
+  });
+  it('separates criticism of fees from the forecast for the entire project', () => {
+    const draft = cards();
+    draft.qualifications = [];
+    draft.topics[0]!.text =
+      'The minister criticized previous consultant costs totaling 3.1 million euros.';
+    expect(assembleFactCards(draft, sourceBlocks(report)).points[0]?.body).toBe(
+      'The minister criticized previous consultant costs. The entire project was estimated to cost 3.1 million euros.',
+    );
   });
   it('keeps a forecast when a compressed total sounds like a completed expense', () => {
     const draft = cards();
