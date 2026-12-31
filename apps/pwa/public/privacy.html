@@ -66,7 +66,7 @@
   <body>
     <main>
       <h1>Privacy</h1>
-      <p class="updated">Updated December 15, 2026</p>
+      <p class="updated">Updated December 31, 2026</p>
       <p>No ads. No analytics. No tracking. No accounts. No data sales.</p>
 
       <h2>Data used</h2>
@@ -78,7 +78,7 @@
       </ul>
       <p>
         The PWA keeps the password, text size, and latest result in local browser storage. The
-        extension keeps the password and latest result on that device; only the text-size setting
+        extension keeps the password and latest result on that device. Only the text-size setting
         may use Chrome Sync. It only reads supported YouTube tabs. Video titles stay on the device
         for display and saved-result restoration. Summary requests omit titles. Older Android
         versions and browser shares without an active service worker may include shared text and
@@ -89,19 +89,22 @@
       <h2>Processing and storage</h2>
       <p>
         The backend requests existing captions from FetchTranscript, Supadata or TranscriptAPI using
-        the video ID. Google Gemini processes the captions to create an English summary. Gemini
-        storage is off for summary requests. Cloudflare KV stores the finished summary, verdict,
-        language, timing, and video ID so repeats are free. Full transcripts and the app password
-        are not stored in the app’s persistent storage on Cloudflare. Before quota storage, the
-        backend replaces the network address with a keyed hash. Cloudflare Durable Objects keep
-        usage counters and temporary link-based summary jobs so a disconnected app can recover its
-        result.
+        the video ID. For owner summaries, the backend sends captions to OpenAI to count tokens and
+        create an English summary. Google Gemini handles guest summaries and can also process owner
+        captions if OpenAI is unavailable, exceeds the cost limit or cannot finish the summary. The
+        app disables response storage on both providers' generation requests. Cloudflare KV stores
+        the finished summary, verdict, language, timing, and video ID so repeats are free. Full
+        transcripts and the app password are not stored in the app’s persistent storage on
+        Cloudflare. Before quota storage, the backend replaces the network address with a keyed
+        hash. Cloudflare Durable Objects keep usage counters and temporary link-based summary jobs
+        so a disconnected app can recover its result.
       </p>
 
       <h2>Sharing</h2>
       <p>
-        Cloudflare, FetchTranscript, Supadata, TranscriptAPI, Google, and Chrome Sync process only
-        the data needed to run the app. Data is not sold or used for ads or credit decisions.
+        Cloudflare, FetchTranscript, Supadata, TranscriptAPI, OpenAI, Google, and Chrome Sync
+        process only the data needed to run the app. Data is not sold or used for ads or credit
+        decisions.
       </p>
 
       <h2>Chrome Limited Use</h2>

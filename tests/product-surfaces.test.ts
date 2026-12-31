@@ -97,7 +97,7 @@ describe('local MVP manifests', () => {
       ]),
     );
     expect(manifestText).not.toContain('http://127.0.0.1');
-    expect(manifestText).not.toMatch(/TRANSCRIPTAPI_API_KEY|GEMINI_API_KEY/u);
+    expect(manifestText).not.toMatch(/TRANSCRIPTAPI_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY/u);
   });
 
   it('ships the required privacy policy without adding it to the primary UI', async () => {
@@ -111,8 +111,8 @@ describe('local MVP manifests', () => {
     expect(privacy).toContain('The URL and title of the active YouTube video.');
     expect(privacy).toContain('shared app password');
     expect(privacy).toContain('public network address');
-    expect(privacy).toContain('keyed hash');
-    expect(privacy).toMatch(/only the text-size setting\s+may use Chrome Sync/u);
+    expect(privacy).toMatch(/keyed\s+hash/u);
+    expect(privacy).toMatch(/only the text-size setting\s+may use Chrome Sync/iu);
     expect(privacy).toMatch(
       /Video titles stay on the device\s+for display and saved-result restoration/u,
     );
@@ -120,6 +120,8 @@ describe('local MVP manifests', () => {
     expect(policy).toContain('Full transcripts and the app password are not stored');
     expect(policy).not.toContain('Pasted captions');
     expect(policy).toContain('FetchTranscript, Supadata');
+    expect(policy).toContain('For owner summaries, the backend sends captions to OpenAI');
+    expect(policy).toContain('Google Gemini handles guest summaries');
   });
 
   it('turns a multi-topic detailed summary into separate labeled blocks', () => {

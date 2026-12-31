@@ -64,6 +64,8 @@ const LUNA_RULES = `Write complete English sentences even in qualifications. Par
 Each card needs only the most relevant 1–4 source IDs, up to 8. Give a worked example with the result for a tutorial. Keep the final exercise or practical advice.
 For independent news items, lead with what actually happened and why. Name what a new product or job actually does. Preserve any condition behind a number, and distinguish a speaker's belief from established facts.`;
 const LUNA_ROUNDUP_RULES = `For this roundup write one card per independent story. In each, keep the specific act, its cause or motive and its outcome. For a legal story include the offense, sentence with duration, and later ruling. State the actual rule or warning that was violated. Give the reported rationale for unusual behavior in the speaker's own terms, with attribution. Cut background and reactions first. Each distinct denial gets its own brief qualification. Aim for 245 words total across all cards and qualifications. Do not turn the separate events within one story into a series of extra cards.`;
+const LUNA_EXPLAINER_RULES = `For commentary and explainers, state the author's central argument and the reason it matters, especially the conclusion near the end. When discussing a chart or comparison, give the author's inference alongside the evidence and explain any limitation. Keep predictions and conditional plans tentative.
+Write every qualification in your own words in one short sentence. Use third-person attribution for the narrator and any quoted speaker. Never borrow their first-person voice. Preserve first-person examples only in translations or clearly attributed short quotations.`;
 
 function buildResponseJsonSchema(
   model: string,
@@ -348,9 +350,15 @@ export class GeminiSummaryProvider implements SummaryProvider {
       stream: false,
       store: false,
       system_instruction: luna
-        ? [SYSTEM_INSTRUCTION, LUNA_RULES, ...(outline.length ? [LUNA_ROUNDUP_RULES] : [])].join(
-            '\n',
-          )
+        ? [
+            SYSTEM_INSTRUCTION,
+            LUNA_RULES,
+            ...(outline.length
+              ? [LUNA_ROUNDUP_RULES]
+              : sourceWordCount > 60 && !decisionReview
+                ? [LUNA_EXPLAINER_RULES]
+                : []),
+          ].join('\n')
         : SYSTEM_INSTRUCTION,
       generation_config: thinkingConfig(firstModel, quick),
       response_format: {
