@@ -4,15 +4,40 @@ import type { SourceFragment } from './coverage.js';
 // insufficient evidence that the whole amount was paid to them.
 function processTotals(fragments: SourceFragment[]) {
   const totals: { id: number; amount: string }[] = [];
-  for (const { id, text } of fragments) {
+  let earlierProcess = false;
+  for (const [index, { id, text }] of fragments.entries()) {
     const pattern =
-      /(?:(?:process|projekts)\s+kopumā\s+izmaks\p{L}*|(?:entire|whole)\s+(?:process|project)\s+(?:will |would |is expected to )?costs?|total cost of (?:the )?(?:process|project) (?:was|is))\s+[$€£]?\s*(\d+(?:[.,]\d{1,2})?)\s*(million|billion|miljon|miljard)/giu;
+      /(?:(?:process|projekts)\s+kopumā\s+izmaks\p{L}*|(?:entire|whole)\s+(?:(?:previous |earlier |prior )?process|project)\s+(?:will |would |is expected to )?costs?|total cost of (?:the )?(?:process|project) (?:was|is))\s+[$€£]?\s*(\d+(?:[.,]\d{1,2})?)\s*(million|billion|miljon|miljard)/giu;
     for (const match of text.matchAll(pattern)) {
       const scale = /^mil(?:lion|jon)/iu.test(match[2]!) ? 'million' : 'billion';
       totals.push({ id, amount: match[1]!.replace(',', '.') + ' ' + scale });
+      // The earlier phase must describe this exact figure. A separate
+      // sentence mentioning a previous plan does not date the total.
+      if (
+        (/^process\b/iu.test(match[0]) &&
+          /(?:līdzšinējais|iepriekšējais)\s+$/iu.test(text.slice(0, match.index))) ||
+        /^(?:whole|entire) (?:earlier|prior|previous) process\b/iu.test(match[0])
+      ) {
+        const next = fragments[index + 1];
+        const context =
+          text.slice(match.index + match[0].length) + (next?.id === id + 1 ? ' ' + next.text : '');
+        earlierProcess = hasSeparateConsultantFee(context);
+      }
     }
   }
-  return totals;
+  return { totals, earlierProcess: totals.length === 1 && earlierProcess };
+}
+
+function hasSeparateConsultantFee(context: string) {
+  if (/\b(?:in other news|finally today|our next story)\b/iu.test(context)) return false;
+  return (
+    /jaunajai (?:sarunu )?grupai piesaistīs konsultantu[.!?]\s+Cik tas izmaksās,? (?:šodien )?neatklāj/iu.test(
+      context,
+    ) ||
+    /\bnew consultant(?:['’]s)? (?:fee|cost) (?:is|was|remains) (?:undisclosed|not disclosed)\b/iu.test(
+      context,
+    )
+  );
 }
 
 // Common caption error: the end of "miljonu" runs into "eiro".
@@ -203,7 +228,7 @@ function decisionCues(fragments: SourceFragment[], source: string) {
 }
 
 export function prepareDecisions(included: SourceFragment[], source: string) {
-  const totals = processTotals(included);
+  const { totals, earlierProcess } = processTotals(included);
   const schedule = decisionSchedule(included);
   const meeting = meetingOutcome(included);
   const denial =
@@ -228,6 +253,7 @@ export function prepareDecisions(included: SourceFragment[], source: string) {
   return {
     included,
     totals,
+    earlierProcess,
     schedule,
     meeting,
     denial,
@@ -263,7 +289,9 @@ export function prepareDecisions(included: SourceFragment[], source: string) {
             id +
             ' — ' +
             amount +
-            ' is the WHOLE process or project total. Write "The entire project ' +
+            (earlierProcess
+              ? ' covers the WHOLE earlier process. The new consultant fee is separate and undisclosed. Write "The earlier process '
+              : ' is the WHOLE process or project total. Write "The entire project ') +
             (/izmaksāšot|(?:will|would|is expected to) cost/iu.test(
               included.find((f) => f.id === id)!.text,
             )
@@ -412,7 +440,13 @@ export function decisionGaps(prepared: DecisionContext, prose: string) {
   }
   for (const { id, amount } of prepared.totals)
     if (!new RegExp(amountPattern(amount), 'iu').test(prose))
-      gaps.push('S' + id + ' — Restore the overall estimate and its precise scope.');
+      gaps.push(
+        'S' +
+          id +
+          (prepared.earlierProcess
+            ? ' — Restore the total for the earlier process, separate from the new consultant fee.'
+            : ' — Restore the overall estimate and its precise scope.'),
+      );
   return gaps;
 }
 
@@ -717,7 +751,9 @@ export function checkDecisions(
                 '(?: euros?| dollars?| pounds?)?)(?: for the (?:whole|entire) (?:process|project))?(?=[.,;]|$)',
               'iu',
             ),
-            '$1. The entire project was estimated to cost $2',
+            prepared.earlierProcess
+              ? '$1. The earlier process was estimated to cost $2'
+              : '$1. The entire project was estimated to cost $2',
           );
         }
         const total = new RegExp(
@@ -748,6 +784,20 @@ export function checkDecisions(
           )
         )
           topic.text = topic.text.replace(reported, '$1 an estimated $2');
+      }
+    }
+    if (prepared.earlierProcess) {
+      // An otherwise valid draft can obscure which phase the total covers.
+      // Change the noun phrase only, keeping attribution, tense and currency.
+      const generic = new RegExp(
+        '\\b(the) (?:entire |whole )?(?:project|process)(?= (?:(?:is|was) (?:expected|estimated) to |will |would )?cost (?:an estimated )?' +
+          amountPattern(amount) +
+          ')',
+        'giu',
+      );
+      for (const item of [...value.topics, ...value.qualifications]) {
+        const refs = Array.isArray(item.evidence) ? item.evidence : [item.evidence];
+        if (refs.includes(id)) item.text = item.text.replace(generic, '$1 earlier process');
       }
     }
     if (

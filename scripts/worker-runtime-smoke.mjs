@@ -12,6 +12,10 @@ const output = await build({
 });
 let transcriptCalls = 0;
 let modelCalls = 0;
+const caption =
+  'Pilsētas bibliotēkā atklāja ūdens noplūdi. Kamēr meistari laboja cauruli, bibliotekāre slēdza lasītavu. Pēc veiksmīgas pārbaudes lasītavu pirmdien atkal atvēra.';
+const route = [];
+let overloadLuna = false;
 let releaseModel;
 const modelGate = new Promise((resolve) => {
   releaseModel = resolve;
@@ -25,6 +29,7 @@ const worker = new Miniflare(
     bindings: {
       APP_PASSWORD: 'test-owner-password',
       GEMINI_API_KEY: 'test-gemini-key',
+      OPENAI_API_KEY: 'test-owner-model',
       FETCHTRANSCRIPT_API_KEY: 'test-owner-captions',
       SUPADATA_API_KEY: 'test-guest-captions',
     },
@@ -43,6 +48,15 @@ const worker = new Miniflare(
         assert.equal(url.searchParams.has('lang'), false);
       if (url.hostname === 'api.fetchtranscript.com') {
         assert.equal(request.headers.get('authorization'), 'Bearer test-owner-captions');
+        const id = url.pathname.split('/').pop();
+        if (id === 'LunaSummary' || id === 'LunaRecover') {
+          route.push('fetchtranscript');
+          return Response.json({
+            video_id: id,
+            language: 'lv',
+            segments: [{ text: caption, start: 0, duration: 12 }],
+          });
+        }
         assert.equal(url.pathname, '/v1/transcripts/abcdefghijk');
         return Response.json({}, { status: 402 });
       }
@@ -58,6 +72,7 @@ const worker = new Miniflare(
             content: [{ text: 'Owner backup', offset: 0, duration: 2000 }],
           });
         transcriptCalls++;
+        route.push('supadata');
         if (id === 'dQw4w9WgXcQ') return Response.json({}, { status: 404 });
         if (id === 'GkWPIssvVis')
           return Response.json(
@@ -66,16 +81,41 @@ const worker = new Miniflare(
           );
         return Response.json({
           lang: 'lv',
-          content: [
-            {
-              text: 'Pilsētas bibliotēkā atklāja ūdens noplūdi. Kamēr meistari laboja cauruli, bibliotekāre slēdza lasītavu. Pēc veiksmīgas pārbaudes lasītavu pirmdien atkal atvēra.',
-              offset: 0,
-              duration: 12000,
-            },
+          content: [{ text: caption, offset: 0, duration: 12000 }],
+        });
+      }
+      if (url.hostname === 'api.openai.com') {
+        assert.equal(request.headers.get('authorization'), 'Bearer test-owner-model');
+        const params = await request.json();
+        assert.equal(params.model, 'gpt-6-luna');
+        assert.match(params.input, /Pilsētas bibliotēkā atklāja ūdens noplūdi/);
+        if (url.pathname === '/v1/responses/input_tokens') {
+          route.push('count');
+          return Response.json({ input_tokens: 2000 });
+        }
+        assert.equal(url.pathname, '/v1/responses');
+        assert.equal(params.store, false);
+        assert.equal(params.service_tier, 'default');
+        route.push('luna');
+        if (overloadLuna) return Response.json({}, { status: 503 });
+        return Response.json({
+          model: params.model,
+          service_tier: 'default',
+          status: 'completed',
+          usage: {
+            input_tokens: 2000,
+            output_tokens: 300,
+            total_tokens: 2300,
+            input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+            output_tokens_details: { reasoning_tokens: 20 },
+          },
+          output: [
+            { type: 'message', content: [{ type: 'output_text', text: JSON.stringify(facts()) }] },
           ],
         });
       }
       if (url.hostname === 'generativelanguage.googleapis.com') {
+        route.push('gemini');
         const params = await request.json();
         assert.equal(params.model, 'gemini-3.5-flash-lite');
         assert.equal(params.generation_config.thinking_level, 'low');
@@ -196,11 +236,13 @@ try {
   assert.deepEqual(await (await dispatch(jobPath, { headers: second })).json(), completed);
   assert.equal(completed.result.language, 'lv');
   assert.equal(completed.result.videoId, 'Gb9H4eozG7M');
+  assert.equal(completed.result.retries.summary, 0);
   assert.deepEqual(completed.result.startSeconds, [0, 0, 0]);
   assert.match(completed.result.summary, /reopened on Monday/iu);
   assert.equal((await dispatch(jobPath, post)).status, 200);
   assert.equal(transcriptCalls, 1);
   assert.equal(modelCalls, 1);
+  assert.deepEqual(route, ['supadata', 'gemini'], 'Guests must not use the paid provider');
   const after = await (await dispatch('/api/status')).json();
   assertCounter(after.freeGeneration.user, { used: 1, limit: 5, remaining: 4 });
 
@@ -289,6 +331,36 @@ try {
   assert.equal(modelCalls, 1);
 
   const ownerHeaders = { 'x-app-password': 'test-owner-password' };
+  for (const videoId of ['LunaSummary', 'LunaRecover']) {
+    route.length = 0;
+    overloadLuna = videoId === 'LunaRecover';
+    const headers = { ...ownerHeaders, 'x-summary-job': crypto.randomUUID() };
+    const start = await dispatch(jobPath, {
+      ...post,
+      headers: { ...post.headers, ...headers },
+      body: JSON.stringify({ url: 'https://youtu.be/' + videoId }),
+    });
+    assert.equal(start.status, 202);
+    await poll(async () => {
+      const response = await dispatch(jobPath, { headers });
+      const payload = await response.json();
+      if (response.status === 202) return false;
+      assert.equal(response.status, 200, JSON.stringify(payload));
+      assert.equal(payload.result.videoId, videoId);
+      assert.equal(payload.result.retries.summary, overloadLuna ? 1 : 0);
+      assert.match(payload.result.summary, /reopened on Monday/iu);
+      return true;
+    });
+    assert.deepEqual(route, [
+      'fetchtranscript',
+      'count',
+      'luna',
+      ...(overloadLuna ? ['gemini'] : []),
+    ]);
+  }
+  const ownerQuota = await (await dispatch('/api/status', { headers: ownerHeaders })).json();
+  assertCounter(ownerQuota.dailyGeneration, { used: 4, limit: 100, remaining: 96 });
+  console.log('Owner Luna, guest Gemini and 503 recovery with one caption lookup per job passed.');
   const backup = await dispatch('/api/transcript?id=abcdefghijk', { headers: ownerHeaders });
   assert.equal((await backup.json()).text, 'Owner backup');
   await poll(
@@ -320,13 +392,13 @@ try {
   assertCounter(afterExhaustion.freeGeneration.user, { used: 1, limit: 5, remaining: 4 });
   assertCounter(afterExhaustion.freeGeneration.shared, { used: 4, limit: 50, remaining: 46 });
   assert.equal(transcriptCalls, 3);
-  assert.equal(modelCalls, 1);
+  assert.equal(modelCalls, 2);
 
   assert.equal((await dispatch('/api/summarize-transcript', post)).status, 404);
   const cached = await dispatch('/api/summarize', post);
   assert.equal(cached.status, 200);
   assert.equal((await cached.json()).language, 'lv');
-  assert.equal(modelCalls, 1);
+  assert.equal(modelCalls, 2);
   assert.equal(transcriptCalls, 3);
   const afterReplay = await (await dispatch('/api/status')).json();
   assertCounter(afterReplay.freeGeneration.user, { used: 1, limit: 5, remaining: 4 });

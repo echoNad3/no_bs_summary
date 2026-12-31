@@ -67,6 +67,29 @@ function service(
 }
 
 describe('SummaryService', () => {
+  it('keeps the complete reading text when regeneration reuses cached captions', async () => {
+    const readingText = 'One heading for every distinct story.';
+    const { instance, transcript } = service({
+      summary: {
+        name: 'test',
+        summarize: async () => ({
+          verdict: 'WATCH',
+          reason: 'Separate headlines make the stories easy to follow.',
+          summary:
+            '- **Start:** The first event happened.\n\n- **Middle:** The second event happened.\n\n- **End:** The final event happened.',
+          readingText,
+        }),
+      },
+    });
+    const input = { url: 'https://youtu.be/dQw4w9WgXcQ' };
+    expect(await instance.summarize(input)).toMatchObject({ source: 'LIVE', readingText });
+    expect(await instance.summarize({ ...input, regenerate: true })).toMatchObject({
+      source: 'CACHED',
+      readingText,
+    });
+    expect(transcript.fetchTranscript).toHaveBeenCalledTimes(1);
+  });
+
   it('runs the existing pipeline and returns only safe product fields', async () => {
     const { instance, summary } = service();
     const result = await instance.summarize({

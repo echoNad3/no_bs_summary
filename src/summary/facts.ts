@@ -342,6 +342,11 @@ export function prepareFactSource(blocks: string[], language = 'unknown') {
 const DISPUTE_OUTCOME =
   /\b(?:sold (?:his|her|their|a) (?:\w+ ){0,2}(?:chain|house|home|car|belongings?)|hand(?:ed|ing|s) out (?:money|cash|\$?[\d,]+|(?:\w+ ){0,2}bills)|gave away (?:money|cash|possessions))\b/iu;
 
+const AUTHENTICITY = /\b(?:authentic\w*|genuin\w*|real|fake|forged|fabricat\w*|doctored)\b/iu;
+const NON_PERSON_PREFIX = /^(?:The|An|State|District|City|Defense|Federal|His|Her|Their)$/u;
+const BALANCE_DENIAL =
+  /\b([\p{L}'’-]+) (?:ow(?:es|ed) (?:him|her|them)|[\p{L}]+) (?:a|the|an outstanding) balance,? a claim (?:that )?(?:he|she|they) (?:strongly )?denied\b/iu;
+
 // An explicit reply can straddle two caption fragments. Restore only a
 // direct rebuttal of the named accuser in this story. Unlabelled speakers
 // are common in clips, so don't assume the accused person said it.
@@ -835,7 +840,7 @@ export function assembleFactCards(
       if (!initial.evidence.includes(recovery.id)) initial.evidence.push(recovery.id);
     }
   }
-  if (boundaries.length) {
+  if (roundupSource) {
     // Use only unambiguous reported responses in the same news item.
     // The usual provenance and attribution checks still run below.
     for (const id of prepared.required) {
@@ -850,12 +855,48 @@ export function assembleFactCards(
       const story = value.topics.filter(
         (t) => t.evidence.some((i) => i >= start && i <= id) && Math.max(...t.evidence) <= end,
       );
-      if (story.length !== 1 || inRanges(id, [...prepared.ads, ...value.excluded])) continue;
+      if (inRanges(id, [...prepared.ads, ...value.excluded])) continue;
+      const line = fragments.get(id)!.text;
+      // A lawyer can address multiple claims in one source fragment. Restore
+      // a missing authenticity dispute separately, never over another reply.
+      const dispute =
+        /\b(\p{Lu}[\p{L}'’-]+?)(?:['’]s)? (attorney|lawyer) said that (?:he|she|they) disputed the authenticity of the ((?:message|recording|video|document|letter)s?)\b/u.exec(
+          window,
+        );
+      if (
+        dispute &&
+        !NON_PERSON_PREFIX.test(dispute[1]!) &&
+        /disputed the authenticity/iu.test(line) &&
+        !value.qualifications.some(
+          (q) => Math.abs(q.evidence - id) <= 1 && AUTHENTICITY.test(q.text),
+        )
+      ) {
+        const name = dispute[1]!;
+        const anchors = story.filter((t) => {
+          if (!new RegExp('\\b' + name + '\\b', 'u').test(t.text)) return false;
+          if (boundaries.length && story.length === 1) return true;
+          if (!textFromFragments(t.evidence).includes(name)) return false;
+          return value.qualifications.some(
+            (q) =>
+              q.topic_id === t.id &&
+              Math.abs(q.evidence - id) <= 1 &&
+              q.text.includes(name) &&
+              /\b(?:attorney|lawyer)\b/iu.test(q.text),
+          );
+        });
+        if (anchors.length === 1)
+          value.qualifications.push({
+            topic_id: anchors[0]!.id,
+            evidence: id,
+            text:
+              name + '’s ' + dispute[2] + ' disputed the authenticity of the ' + dispute[3] + '.',
+          });
+      }
+      if (!boundaries.length || story.length !== 1) continue;
       const card = story[0]!;
       const replies = value.qualifications.filter((q) => q.topic_id === card.id);
       const add = (text: string) =>
         value.qualifications.push({ topic_id: card.id, evidence: id, text });
-      const line = fragments.get(id)!.text;
       // A repeated allegation is not the response to it. When the source
       // explicitly negates evidence of payment, require both the same role
       // and the allegation in this story before attaching the correction.
@@ -863,33 +904,25 @@ export function assembleFactCards(
         /\bno (?:credible |actual |concrete )?evidence that (?:this|the) ([\p{L}-]+) was paid(?=[.!?]| to be\b)/iu.exec(
           line,
         );
-      if (
-        payment &&
-        !replies.some((q) =>
-          /\b(?:no|without|zero) (?:\w+ ){0,2}(?:evidence|proof)\b/iu.test(q.text),
-        )
-      ) {
+      if (payment) {
         const role = payment[1]!.toLowerCase();
         const allegation = nearby(id - 4, id - 1).toLowerCase();
         if (
           (allegation.includes('paid ' + role) || allegation.includes(role + ' was paid')) &&
           [card.text, ...replies.map((q) => q.text)].some((t) => t.toLowerCase().includes(role))
-        )
-          add('The report found no evidence that the ' + role + ' was paid.');
+        ) {
+          const caveat = replies.find((q) =>
+            /\b(?:no|without|zero) (?:\w+ ){0,2}(?:evidence|proof)\b/iu.test(q.text),
+          );
+          if (!caveat) add('The report found no evidence that the ' + role + ' was paid.');
+          else if (
+            caveat.evidence === id &&
+            caveat.text.toLowerCase().endsWith(' ' + role + ' was paid to be.') &&
+            /\bwas paid to be which\b/iu.test(line)
+          )
+            caveat.text = caveat.text.replace(/ to be\.$/iu, '.');
+        }
       }
-      const dispute =
-        /\b(\p{Lu}[\p{L}’-]+) (attorney|lawyer) said that (?:he|she|they) disputed the authenticity of the (message|recording|video|document|letter)\b/u.exec(
-          window,
-        );
-      if (
-        dispute &&
-        /disputed the authenticity/iu.test(line) &&
-        card.text.includes(dispute[1]!) &&
-        !replies.some((q) => /authentic|forged|genuine|attorney|lawyer/iu.test(q.text))
-      )
-        add(
-          dispute[1] + '’s ' + dispute[2] + ' disputed the authenticity of the ' + dispute[3] + '.',
-        );
       const spokesman =
         /\b(?:[Aa] )?(spokes(?:man|woman|person)) for (the [\p{L} ]{3,56}?) denied (?:the )?(?:various )?allegations,? calling (?:the )?claims unsubstantiated\b/u.exec(
           window,
@@ -898,18 +931,26 @@ export function assembleFactCards(
         spokesman &&
         /denied/iu.test(line) &&
         !replies.some(
-          (q) => Math.abs(q.evidence - id) <= 1 && /denied|unsubstantiated/iu.test(q.text),
+          (q) =>
+            Math.abs(q.evidence - id) <= 1 &&
+            (/\bunsubstantiated\b/iu.test(q.text) ||
+              (/\bdenied\b/iu.test(q.text) &&
+                (/\bspokes(?:man|woman|person)\b/iu.test(q.text) ||
+                  q.text.toLowerCase().includes(spokesman[2]!.slice(4).toLowerCase())))),
         )
       )
         add('A ' + spokesman[1] + ' for ' + spokesman[2] + ' denied the allegations.');
-      const debt =
-        /\b([\p{L}’-]+) [\p{L}]+ (?:a|the|an outstanding) balance,? a claim (?:that )?(?:he|she|they) (?:strongly )?denied\b/iu.exec(
-          window,
-        );
+      const debt = BALANCE_DENIAL.exec(window);
       if (
         debt &&
         /\bdenied\b/iu.test(line) &&
-        !replies.some((q) => Math.abs(q.evidence - id) <= 1 && /denied|debt|balance/iu.test(q.text))
+        !replies.some(
+          (q) =>
+            Math.abs(q.evidence - id) <= 1 &&
+            (/\b(?:debt|balance|owing)\b|^(?:A|That) claim\b/iu.test(q.text) ||
+              (/\bdenied\b/iu.test(q.text) &&
+                q.text.toLowerCase().includes(debt[1]!.toLowerCase()))),
+        )
       ) {
         const people = new Set(
           [...nearby(id - 4, id).matchAll(/\b(\p{Lu}\p{Ll}+) (\p{Lu}[\p{L}’'-]+)\b/gu)]
@@ -1029,27 +1070,6 @@ export function assembleFactCards(
         [...subjectWords(qualification.text)].some((word) => cited.has(word));
     }
     const qId = qualification.evidence;
-    // Restore an explicit response when the cited attorney's later
-    // explanation was copied instead of the dispute itself.
-    const contested =
-      /\b(\p{Lu}[\p{L}'’-]+)(?:['’]s)? (attorney|lawyer) said that (?:he|she|they) disputed the authenticity of the (message|recording|video|document|letter)\b/u.exec(
-        localContext,
-      );
-    if (
-      roundupSource &&
-      contested &&
-      qualification.text.includes(contested[1]!) &&
-      /\b(?:attorney|lawyer)\b/iu.test(qualification.text) &&
-      !/\bauthentic/iu.test(qualification.text) &&
-      textFromFragments(topic.evidence).includes(contested[1]!)
-    )
-      qualification.text =
-        contested[1] +
-        '’s ' +
-        contested[2] +
-        ' disputed the authenticity of the ' +
-        contested[3] +
-        '.';
     const between = (id: number) => id > end && id <= qId;
     // Explicit rebuttals are required evidence themselves. A local reply
     // can follow a short aside only if both the story and reply are grounded.
@@ -1186,23 +1206,36 @@ export function assembleFactCards(
       qualification.text = qualification.text.replace(
         /^(\p{Lu}[\p{L}'’-]+) (attorney|lawyer|spokesperson) (said|denied|disputed)\b/u,
         (phrase, name: string, role: string, verb: string) =>
-          topic.text.includes(' ' + name + ' ') &&
-          !/^(?:The|An|State|District|City|Defense|Federal)$/u.test(name)
+          topic.text.includes(' ' + name + ' ') && !NON_PERSON_PREFIX.test(name)
             ? name + '’s ' + role + ' ' + verb
             : phrase,
       );
     }
+    // A clipped follow-up can have no identifiable subject. Keep the plan
+    // separate from the denial without guessing who filed or threatened suit.
+    if (
+      roundupSource &&
+      /^(?:with )?announcing (?:yesterday )?that (?:he|she)(?:['’]s| is) (?:now )?(?:even )?planning to sue (?:him|her|them) for defamation\.$/iu.test(
+        qualification.text,
+      ) &&
+      /\b(?:he|she)(?:['’]s| is) (?:now )?(?:even )?planning to (?:sue (?:him|her|them)|sewer) for defamation\b/iu.test(
+        later,
+      ) &&
+      BALANCE_DENIAL.test(localContext)
+    )
+      qualification.text = 'The report also mentioned plans for a defamation suit.';
     // A denial can fall on a fragment boundary. The following sentence
     // fragment about someone's plans cannot substitute for the actual denial.
     if (
-      /^(?:With (?:announcing|saying|claiming|reporting|stating)\b|A claim (?:that )?(?:he|she|they) (?:strongly )?denied\b)|\bbalance,? a claim (?:that )?(?:he|she|they) (?:strongly )?denied\b/iu.test(
+      /^(?:With (?:announcing|saying|claiming|reporting|stating)\b|(?:A|That) claim (?:that )?(?:he|she|they) (?:strongly )?denied\b)/iu.test(
         qualification.text,
-      )
+      ) ||
+      (!AUTHENTICITY.test(qualification.text) &&
+        /\bbalance,? a claim (?:that )?(?:he|she|they) (?:strongly )?denied\b/iu.test(
+          qualification.text,
+        ))
     ) {
-      const match =
-        /\b([\p{L}'’-]+) [\p{L}]+ (?:a|the|an outstanding) balance,? a claim (?:that )?(?:he|she|they) (?:strongly )?denied\b/iu.exec(
-          localContext,
-        );
+      const match = BALANCE_DENIAL.exec(localContext);
       const names = new Set(
         [
           ...(citedContext + ' ' + textFromFragments([qId - 3, qId - 2])).matchAll(
@@ -1212,9 +1245,13 @@ export function assembleFactCards(
           .filter(([, , last]) => last!.toLowerCase() === match?.[1]?.toLowerCase())
           .map(([full]) => full),
       );
-      if (names.size === 1)
-        qualification.text = [...names][0] + ' denied the claim about the balance.';
-      else
+      if (names.size === 1) {
+        const denial = [...names][0] + ' denied the claim about the balance.';
+        const split = qualification.text.search(
+          /(?<=[.!?]) And that [^.!?]+ balance,? a claim\b/iu,
+        );
+        qualification.text = split > 0 ? qualification.text.slice(0, split) + ' ' + denial : denial;
+      } else
         issues.push(
           'Qualification at S' +
             qualification.evidence +
@@ -1269,12 +1306,7 @@ export function assembleFactCards(
     const authenticityDispute = /\bdisputed the authenticity\b/iu.test(
       fragments.get(required)!.text,
     );
-    if (
-      authenticityDispute &&
-      !nearby.some((q) =>
-        /\b(?:authentic\w*|genuin\w*|real|fake|forged|fabricat\w*|doctored)\b/iu.test(q.text),
-      )
-    )
+    if (authenticityDispute && !nearby.some((q) => AUTHENTICITY.test(q.text)))
       issues.push(
         `Keep the reported dispute over authenticity at S${required}, with its actor and the item disputed. An adjacent denial about a different subject does not cover it.`,
       );

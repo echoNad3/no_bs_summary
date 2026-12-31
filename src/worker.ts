@@ -37,7 +37,10 @@ import {
   DEFAULT_GEMINI_MODEL,
   GEMINI_PROMPT_VERSION,
   GeminiSummaryProvider,
+  LUNA_MODEL,
 } from './summary/gemini.js';
+import { LunaFirstProvider } from './summary/luna-first.js';
+import { creditOwnerSummary } from './summary/luna-budget.js';
 import { HostedCaptions, supadataBalance, type CaptionProvider } from './transcript/hosted.js';
 import { TranscriptApiProvider } from './transcript/transcriptapi.js';
 import { DEFAULT_END_TO_END_TIMEOUT_MS } from './config.js';
@@ -61,6 +64,7 @@ export interface WorkerEnv {
   GENERATION_QUOTA?: GenerationQuotaNamespaceLike;
   SUMMARY_JOBS?: GenerationQuotaNamespaceLike;
   GEMINI_API_KEY?: string;
+  OPENAI_API_KEY?: string;
   TRANSCRIPTAPI_API_KEY?: string;
   FETCHTRANSCRIPT_API_KEY?: string;
   SUPADATA_API_KEY?: string;
@@ -469,6 +473,15 @@ async function runSummary(
   let result: SummarizeResponse;
   try {
     result = await service.summarize(input, requestOptions);
+    if (reserved && access === 'owner' && env.OPENAI_API_KEY?.trim() && env.GENERATION_QUOTA) {
+      // Accounting outages can only reduce the next paid allowance. Never
+      // turn a completed summary into a user-facing error.
+      const credit = creditOwnerSummary(env.GENERATION_QUOTA).catch(() =>
+        console.warn('Luna credit unavailable'),
+      );
+      if (deps.waitUntil) deps.waitUntil(credit);
+      else await credit;
+    }
     if (reserved && reservationId) await completeFree(env, deps, reservationId);
   } catch (error) {
     if (reserved && reservationId && isRefundableSummaryFailure(error)) {
@@ -482,7 +495,7 @@ async function runSummary(
       JSON.stringify({
         event: 'summary_completed',
         requestId: deps.requestId,
-        model: env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL,
+        model: diagnostic.attemptedModel ?? summaryRoute(env, access),
         promptVersion: GEMINI_PROMPT_VERSION,
         requestMs,
         firstAttemptSuccess: diagnostic.summaryCacheHit
@@ -580,7 +593,7 @@ async function jobCoordinator(env: WorkerEnv, start: SummaryJobStart) {
     videoId,
     start.input.language.toLowerCase(),
     start.input.regenerate,
-    env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL,
+    summaryRoute(env, start.access),
     GEMINI_PROMPT_VERSION,
   ]);
   const key = createHash('sha256')
@@ -1258,6 +1271,13 @@ function captionProvider(env: WorkerEnv, access: QuotaAccess, deps: WorkerDeps):
   return new TranscriptApiProvider(legacy);
 }
 
+function summaryRoute(env: WorkerEnv, access: QuotaAccess) {
+  const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  return access === 'owner' && env.OPENAI_API_KEY?.trim() && env.GENERATION_QUOTA
+    ? LUNA_MODEL + '+' + model
+    : model;
+}
+
 export function getService(
   env: WorkerEnv,
   access: QuotaAccess = 'free',
@@ -1272,13 +1292,18 @@ export function getService(
     );
   }
   const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const gemini = new GeminiSummaryProvider(geminiKey, model);
+  const lunaKey = access === 'owner' ? env.OPENAI_API_KEY?.trim() : undefined;
   const timeoutMs = configuredLimit(env.END_TO_END_TIMEOUT_MS) ?? DEFAULT_END_TO_END_TIMEOUT_MS;
   return new SummaryService({
     transcriptProvider: captionProvider(env, access, deps),
-    summaryProvider: new GeminiSummaryProvider(geminiKey, model),
+    summaryProvider:
+      lunaKey && env.GENERATION_QUOTA
+        ? new LunaFirstProvider(lunaKey, env.GENERATION_QUOTA, gemini, deps.requestId)
+        : gemini,
     cache: transcriptCache,
     summaryCache: new KvSummaryCache(env.SUMMARIES),
-    summaryModel: model,
+    summaryModel: summaryRoute(env, access),
     summaryPromptVersion: GEMINI_PROMPT_VERSION,
     timeoutMs,
   });

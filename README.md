@@ -17,6 +17,14 @@ A phone-first YouTube summarizer with blunt `WATCH`, `SKIM`, or `SKIP` verdicts.
 - Keeps provider keys and the shared password on the Worker.
 - Updates the Android app from Settings and verifies every APK before installation.
 
+## Summary models
+
+Set the optional Worker secret `OPENAI_API_KEY` with `npx wrangler secret put OPENAI_API_KEY` for owner requests. Use a project key with Responses write access and a monthly spending limit. Keep all secrets out of client builds. Rotate the key before expiry. Removing it routes new requests to Gemini.
+
+Owners with a configured key use GPT-6 Luna Standard with low reasoning. Guest requests use Gemini. If Luna is unavailable, runs out of time, exceeds the cost allowance or fails validation after a correction, the same job continues with Gemini using the captions already in memory. The two routes have separate summary cache keys. Gemini keeps its own backup for temporary failures.
+
+The Worker counts the prompt before each paid call and reserves the maximum token cost. Drafts and corrections share a $0.0099 limit. The quota object also caps total reservations between successful owner generations at that amount, including failed attempts. Unknown charges keep their full reservation. A successful owner generation on either provider opens the next allowance. Check the rates in `src/summary/luna.ts` against [OpenAI pricing](https://developers.openai.com/api/docs/pricing) when changing models. This covers model tokens only.
+
 ## Caption providers
 
 The production Wrangler configuration requires both `FETCHTRANSCRIPT_API_KEY` and `SUPADATA_API_KEY` in addition to the existing password and Gemini secrets. Supply both before deployment. Never include these keys in client builds. See `.dev.vars.example` for local settings.

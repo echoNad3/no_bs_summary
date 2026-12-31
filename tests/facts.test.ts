@@ -162,6 +162,105 @@ describe('source-backed fact cards', () => {
     expect(summary.points[1]?.body).toContain('whether the screenshots were genuine');
   });
 
+  it.each([true, false])(
+    'keeps three independent replies once when a lawyer discusses two claims (authenticity already present: %s)',
+    (hasDispute) => {
+      const draft = cards();
+      draft.content_type = 'news_roundup';
+      draft.topics[0]!.text = 'Dana Reed resigned after a report about supplier Robin Jones.';
+      draft.topics[0]!.evidence = [1, 2];
+      draft.topics[1]!.evidence = [3];
+      draft.topics[2]!.evidence = [4];
+      const text = [
+        'Dana Reed met Robin Jones. Reed’s lawyer said that she disputed the authenticity of the letters. Reed received speaking fees. Jones owed her a balance, a claim he denied.',
+        'An update said he is planning to sue her for defamation. A spokesperson for the council denied the allegations, calling the claims unsubstantiated.',
+        'In other news, Blair accused Alex of wrongdoing.',
+        'Finally today, Blair sold a chain.',
+      ]
+        .map((line) => line + ' ' + 'context '.repeat(40 - line.split(' ').length))
+        .join('');
+      draft.qualifications = [
+        {
+          topic_id: 1,
+          evidence: 1,
+          text: 'Reed’s lawyer said she received speaking fees. And that Jones owed her a balance, a claim he denied.',
+        },
+        {
+          topic_id: 1,
+          evidence: 2,
+          text: 'announcing that he is planning to sue her for defamation.',
+        },
+        {
+          topic_id: 1,
+          evidence: 2,
+          text: 'A spokesperson for the council called the claims unsubstantiated.',
+        },
+      ];
+      if (hasDispute)
+        draft.qualifications.push({
+          topic_id: 1,
+          evidence: 1,
+          text: 'Reed’s lawyer questioned whether the letters were genuine.',
+        });
+      const { points } = assembleFactCards(draft, sourceBlocks(text));
+      const first = points[0]!.body;
+      expect(first.match(/authenticity|genuine/gu)).toHaveLength(1);
+      expect(first).toContain('speaking fees.');
+      expect(first.match(/Robin Jones denied the claim about the balance\./gu)).toHaveLength(1);
+      expect(first.match(/unsubstantiated/gu)).toHaveLength(1);
+      expect(first).toContain('The report also mentioned plans for a defamation suit.');
+      expect(first).not.toContain('announcing');
+      expect(
+        points
+          .slice(1)
+          .map((point) => point.body)
+          .join(' '),
+      ).not.toMatch(/letters|balance|defamation/u);
+    },
+  );
+
+  it('does not replace a second denial when the same attorney explains a separate payment', () => {
+    const draft = cards();
+    draft.content_type = 'news_roundup';
+    draft.topics[1]!.text = 'Dana Reed responded to reports of improper payments.';
+    const blocks = sourceBlocks(
+      'Dana Reed attorney said that she disputed the authenticity of the letter. Her attorney also denied any improper payments.',
+    );
+    draft.qualifications = [
+      { topic_id: 2, evidence: 1, text: 'Reed’s attorney denied any improper payments.' },
+    ];
+    const body = assembleFactCards(draft, blocks).points[1]!.body;
+    expect(body).toContain(draft.qualifications[0]!.text);
+    expect(body).toContain('Reed’s attorney disputed the authenticity of the letter.');
+  });
+
+  it.each(['council', 'supplier'])(
+    'distinguishes an adjacent %s denial from the other reply',
+    (present) => {
+      const draft = cards();
+      draft.content_type = 'news_roundup';
+      const text = [
+        'Dana Reed met Robin Jones. Jones owed a balance, a claim he denied. A spokesperson for the council denied allegations, calling the claims unsubstantiated.',
+        'In other news, Blair accused Alex of wrongdoing.',
+        'Finally today, Blair sold a chain.',
+      ]
+        .map((line) => line + ' ' + 'context '.repeat(40 - line.split(' ').length))
+        .join('');
+      draft.topics[0]!.text = 'The council met with a supplier over a payment dispute.';
+      draft.topics[1]!.evidence = [2];
+      draft.topics[2]!.evidence = [3];
+      const reply =
+        present === 'supplier'
+          ? 'Robin Jones denied owing a balance.'
+          : 'The council denied the allegations.';
+      draft.qualifications = [{ topic_id: 1, evidence: 1, text: reply }];
+      const body = assembleFactCards(draft, sourceBlocks(text)).points[0]!.body;
+      expect(body).toContain(reply);
+      expect(body.match(/Jones denied/gu)).toHaveLength(1);
+      expect(body.match(/council denied/gu)).toHaveLength(1);
+    },
+  );
+
   it('accepts a closing caveat only when no other story intervenes', () => {
     const draft = cards();
     draft.content_type = 'other';
@@ -460,6 +559,17 @@ describe('source-backed fact cards', () => {
     const result = assembleFactCards(draft, sourceBlocks(text));
     expect(result.points[0]?.body).toContain('no evidence that the organizer was paid.');
     expect(result.points[1]?.body).not.toContain('organizer');
+    draft.qualifications = [
+      { topic_id: 1, evidence: 3, text: 'There is no evidence that the organizer was paid to be.' },
+    ];
+    const clipped = text.replace('was paid. update update update', 'was paid to be which');
+    expect(assembleFactCards(draft, sourceBlocks(clipped)).points[0]?.body).toContain(
+      'There is no evidence that the organizer was paid.',
+    );
+    draft.qualifications[0]!.text = 'There is no evidence that the organizer was paid to be there.';
+    expect(assembleFactCards(draft, sourceBlocks(clipped)).points[0]?.body).toContain(
+      draft.qualifications[0]!.text,
+    );
   });
 
   it('keeps the end of a range and the later outcome intact', () => {

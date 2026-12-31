@@ -1,5 +1,7 @@
 # Copy this file to `.dev.vars` for local `wrangler dev`. Never commit `.dev.vars`.
 GEMINI_API_KEY=
+# Optional. Owner summaries try GPT-6 Luna Standard, then Gemini.
+OPENAI_API_KEY=
 # Both keys: FetchTranscript for owners, Supadata for guests and owner failover.
 # With just one key, automatic lookups are owner-only.
 FETCHTRANSCRIPT_API_KEY=

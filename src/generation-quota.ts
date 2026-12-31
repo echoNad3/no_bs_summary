@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { updateLunaBudget } from './summary/luna-budget.js';
 
 const QUOTA_OBJECT_NAME = 'generation-quota';
 const QUOTA_API_ORIGIN = 'https://generation-quota.internal';
@@ -110,6 +111,12 @@ export class GenerationQuota extends DurableObject<WorkerBindings> {
       input = await request.json();
     } catch {
       return quotaJson(400, { error: 'Invalid JSON.' });
+    }
+    if (new URL(request.url).pathname === '/luna') {
+      return quotaJson(
+        200,
+        this.ctx.storage.transactionSync(() => updateLunaBudget(this.ctx.storage.sql, input)),
+      );
     }
     if (
       input &&

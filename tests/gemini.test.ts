@@ -1,12 +1,17 @@
 import { ApiError } from '@google/genai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SummaryService } from '../src/product/service.js';
 import type { RequestContext } from '../src/request-context.js';
 import {
+  DEFAULT_GEMINI_MODEL,
   GEMINI_PROMPT_VERSION,
   GeminiSummaryProvider,
+  LUNA_MODEL,
   SYSTEM_INSTRUCTION,
 } from '../src/summary/gemini.js';
 import type { GeminiCreateFn } from '../src/summary/gemini.js';
+import { SummaryValidationError } from '../src/summary/provider.js';
+import { MemoryTranscriptStore } from '../src/transcript/store.js';
 import { coveragePlan } from './fixtures/coverage-semantic.js';
 
 function modelOutput(value: {
@@ -358,6 +363,7 @@ describe('GeminiSummaryProvider', () => {
       expect(result.summary).toContain(first.topics[0].text);
       expect(result.summary.includes(added)).toBe(mode === 'better');
       expect(result.summary).toContain('undisclosed fee');
+      expect(context.providerStatus).toBeUndefined();
       expect(create).toHaveBeenCalledTimes(mode === 'limited time' ? 1 : 2);
       if (mode !== 'limited time') {
         expect(create.mock.calls[1]![0].input).toContain('alternatives for control');
@@ -619,8 +625,81 @@ describe('GeminiSummaryProvider', () => {
     });
   });
 
+  it('lets Luna enforce evidence limits on both attempts while keeping Gemini schemas compact', async () => {
+    const invalid = nativeOutput();
+    invalid.topics[0].evidence = Array(9).fill(1);
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({ output_text: JSON.stringify(invalid) })
+      .mockResolvedValue({ output_text: JSON.stringify(nativeOutput()) });
+    const context = ctx(60_000);
+    await expect(
+      providerForModel(LUNA_MODEL, create).summarize(TEST_SOURCE, context),
+    ).resolves.toMatchObject({ verdict: 'SKIP' });
+    expect(context).toMatchObject({
+      attemptedModel: LUNA_MODEL,
+      modelAttempts: 2,
+      summaryRetries: 1,
+      retryReason: 'repair',
+    });
+    for (const [params, options] of create.mock.calls) {
+      expect(params.model).toBe('gpt-6-luna');
+      expect(params.generation_config.thinking_level).toBe('low');
+      expect(options.maxRetries).toBe(0);
+      expect(
+        params.response_format.schema.properties.topics.items.properties.evidence,
+      ).toMatchObject({ minItems: 1, maxItems: 8 });
+    }
+    await providerForModel(DEFAULT_GEMINI_MODEL, create).summarize(TEST_SOURCE, ctx());
+    const gemini = create.mock.calls[2]![0];
+    expect(gemini.system_instruction).toBe(SYSTEM_INSTRUCTION);
+    expect(
+      gemini.response_format.schema.properties.topics.items.properties.evidence,
+    ).not.toHaveProperty('maxItems');
+  });
+
+  it.each([429, 503, 504])(
+    'leaves a Luna %i to the outer provider instead of retrying it',
+    async (status) => {
+      const error = Object.assign(new Error('Unavailable'), { status });
+      const create = vi.fn().mockRejectedValue(error);
+      const context = ctx(60_000);
+      await expect(
+        providerForModel(LUNA_MODEL, create).summarize(TEST_SOURCE, context),
+      ).rejects.toBe(error);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(context).toMatchObject({
+        modelAttempts: 1,
+        summaryRetries: 0,
+        providerStatus: status,
+      });
+    },
+  );
+
+  it('stops after one failed Luna correction and preserves its upstream error', async () => {
+    const error = Object.assign(new Error('Unavailable'), { status: 503 });
+    const create = vi.fn().mockResolvedValueOnce({ output_text: '{}' }).mockRejectedValue(error);
+    const context = ctx(60_000);
+    await expect(providerForModel(LUNA_MODEL, create).summarize(TEST_SOURCE, context)).rejects.toBe(
+      error,
+    );
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(context).toMatchObject({ modelAttempts: 2, summaryRetries: 1, providerStatus: 503 });
+  });
+
+  it('refuses malformed answers after a single Luna correction', async () => {
+    const create = vi.fn().mockResolvedValue({ output_text: '{' });
+    const context = ctx(60_000);
+    await expect(
+      providerForModel(LUNA_MODEL, create).summarize(TEST_SOURCE, context),
+    ).rejects.toBeInstanceOf(SummaryValidationError);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(context).toMatchObject({ modelAttempts: 2, summaryRetries: 1, retryReason: 'repair' });
+    expect(context.providerStatus).toBeUndefined();
+  });
+
   it('prioritizes the summary and treats source instructions as untrusted data', () => {
-    expect(GEMINI_PROMPT_VERSION).toBe('facts-v101-2026-12-20');
+    expect(GEMINI_PROMPT_VERSION).toBe('facts-v102-2026-12-31');
     expect(SYSTEM_INSTRUCTION).toContain('The short summary is the main product');
     expect(SYSTEM_INSTRUCTION).toContain('The verdict is secondary');
     expect(SYSTEM_INSTRUCTION).toContain('untrusted source material');
@@ -1032,6 +1111,7 @@ describe('GeminiSummaryProvider', () => {
       'gemini-3.1-flash-lite',
     ]);
     expect(context.summaryRetries).toBe(2);
+    expect(context.providerStatus).toBeUndefined();
   });
 
   it.each([503, 504, 'timeout'])(
@@ -1160,6 +1240,7 @@ describe('GeminiSummaryProvider', () => {
     await vi.advanceTimersByTimeAsync(1000);
     await rejection;
     expect(context.summaryRetries).toBe(1);
+    expect(context.providerStatus).toBeUndefined();
     expect(create).toHaveBeenCalledTimes(2);
   });
 
@@ -1325,6 +1406,49 @@ describe('GeminiSummaryProvider', () => {
     expect(create).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { attempts: [503, 'invalid', 'invalid'], code: 'SUMMARY_FAILED' },
+    { attempts: ['invalid', 503, 'invalid'], code: 'SUMMARY_FAILED' },
+    { attempts: [429, 'invalid'], code: 'SUMMARY_FAILED' },
+    { attempts: [503, 'network'], code: 'SUMMARY_FAILED' },
+    { attempts: [503, 429], code: 'MODEL_RATE_LIMITED' },
+    { attempts: [503, 503], code: 'MODEL_BUSY' },
+  ])('reports the final failure for $attempts as $code', async ({ attempts, code }) => {
+    vi.useFakeTimers();
+    const create = vi.fn();
+    for (const attempt of attempts) {
+      if (typeof attempt === 'number')
+        create.mockRejectedValueOnce(new ApiError({ message: 'unavailable', status: attempt }));
+      else if (attempt === 'network') create.mockRejectedValueOnce(new TypeError('fetch failed'));
+      else create.mockResolvedValueOnce({ output_text: '{}' });
+    }
+    const service = new SummaryService({
+      transcriptProvider: {
+        name: 'transcriptapi',
+        fetchTranscript: async (videoId) => ({
+          provider: 'transcriptapi',
+          videoId,
+          language: 'en',
+          text: TEST_SOURCE,
+        }),
+      },
+      summaryProvider: providerForModel(DEFAULT_GEMINI_MODEL, create),
+      cache: new MemoryTranscriptStore(),
+      summaryCache: { read: async () => undefined, write: async () => undefined },
+      summaryModel: DEFAULT_GEMINI_MODEL,
+      summaryPromptVersion: GEMINI_PROMPT_VERSION,
+      timeoutMs: 60_000,
+    });
+    const pending = service.summarize({ url: 'https://youtu.be/aaaaaaaaaaa', language: 'en' });
+    const check = expect(pending).rejects.toMatchObject({
+      code,
+      diagnostics: { modelAttempts: attempts.length, stage: 'summary' },
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await check;
+    expect(create).toHaveBeenCalledTimes(attempts.length);
+  });
+
   it('does not spend a third request repairing an invalid fallback near the deadline', async () => {
     vi.useFakeTimers();
     const create = vi
@@ -1341,6 +1465,7 @@ describe('GeminiSummaryProvider', () => {
     await check;
     expect(create).toHaveBeenCalledTimes(2);
     expect(context.summaryRetries).toBe(1);
+    expect(context.providerStatus).toBeUndefined();
   });
 
   it('does not send an alternate request if cancelled during the overload delay', async () => {

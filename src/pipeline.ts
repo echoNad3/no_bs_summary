@@ -204,6 +204,7 @@ async function summarizeCached(
       verdict: summary.verdict,
       reason: summary.reason,
       summary: summary.summary,
+      ...(summary.readingText ? { readingText: summary.readingText } : {}),
       ...(summary.startSeconds ? { startSeconds: summary.startSeconds } : {}),
       videoId: input.videoId,
       language: transcript.language,

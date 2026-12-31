@@ -338,6 +338,9 @@ describe('quoted source coverage', () => {
     'The host argues that evidence is insufficient.',
     'The cited research suggests a tentative explanation.',
     'Recent scientific studies demonstrate a tentative effect.',
+    'Mathematician Gregory Galperin discovered that the collision count gives the digits of pi.',
+    'The researcher discovers that the result depends on the ratio.',
+    'Researchers discover that the result depends on the ratio.',
     'The host outlines a possible mechanism.',
     'The host cites research showing a possible effect.',
     'Dahl and colleagues review how the mechanism might work.',
@@ -368,10 +371,14 @@ describe('quoted source coverage', () => {
       assembleCoverage(value, [source + ' A clinical study discusses hormones.']).points,
     ).toHaveLength(3);
   });
-  it('does not match a reporting verb inside a longer word', () => {
+  it.each([
+    'Kai Cenat deniesomething else.',
+    'It was discovered that the collision count gives the digits of pi.',
+    'The discovery was a surprise.',
+  ])('rejects missing attribution or a partial verb match: %s', (text) => {
     const value = coveragePlan();
     value.topics[0]!.kind = 'attributed';
-    value.topics[0]!.text = 'Kai Cenat deniesomething else.';
+    value.topics[0]!.text = text;
     expect(() => assembleCoverage(value, [source])).toThrow('explicit source attribution');
   });
   it('preserves coherent unequal groups, labels and topic order', () => {
